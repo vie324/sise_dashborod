@@ -585,3 +585,25 @@ test('未契約の理由: タブとメモで記録し、理由ごとの人数と
     await db.from('dash_config').delete().eq('key', leads.leadsKeyOf(PREV, 'store-1'));
   }
 });
+
+test('今月これからの新規予約: 当月だけ、今日〜月末の新規の予約を媒体ごとに数える（キャンセルの取り直しも新規）', async () => {
+  const realNow = Date.now;
+  Date.now = () => Date.parse(`${CURRENT}-10T12:00:00+09:00`);
+  try {
+    provider.clearSalonOneCache();
+    const s = await summary.buildSummary(null, { month: CURRENT, storeId: 'store-1' });
+    const u = s.upcomingNew;
+    assert.equal(u.from, `${CURRENT}-10`);
+    assert.match(u.to, new RegExp(`^${CURRENT}-(28|29|30|31)$`));
+    // 20日 ホットペッパー・21日 Instagram・22日 5日の予約（ホットペッパー）をキャンセルした方の取り直し。23日の当日キャンセルは数えない
+    assert.equal(u.total, 3);
+    assert.deepEqual(u.channels.map((c) => [c.label, c.count]), [['ホットペッパー', 2], ['Instagram', 1]]);
+    assert.equal(u.threeChannels, 2);
+    // 駅前店（102）には今月これからの新規の予約が無い
+    assert.equal((await summary.buildSummary(null, { month: CURRENT, storeId: 'store-2' })).upcomingNew.total, 0);
+    // 締まった月には出さない
+    assert.equal((await summary.buildSummary(null, { month: PREV, storeId: 'store-1' })).upcomingNew, null);
+  } finally {
+    Date.now = realNow;
+  }
+});

@@ -53,9 +53,9 @@ test('明細は next_cursor で最後まで辿る（削除済みの行も返る�
 
 test('受付履歴は店舗ごと・ページを辿って取得する', async () => {
   const rows = await fetchReceptions(salonOneConfig(), { from: '2026-09-01', to: '2026-09-30', shopId: '101' });
-  assert.equal(rows.length, 9);
+  assert.equal(rows.length, 13);
   const pages = calls.filter((u) => u.pathname.endsWith('/marketing/reception-history'));
-  assert.equal(pages.length, 3); // 疑似 SalonOne は 1ページ 4件
+  assert.equal(pages.length, 4); // 疑似 SalonOne は 1ページ 4件
   assert.equal(pages[0].searchParams.get('shop_id'), '101');
 });
 
