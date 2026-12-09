@@ -80,6 +80,12 @@ function StoreKpis({ summary, storeGoal }) {
           `3経路 ${num(s.contract3ch.visits)}名`,
         ].filter(Boolean).join('・')}
         onClick={canOpenSales ? () => navigate('/sales?focus=new') : undefined}>
+        {summary.upcomingNew ? (
+          <span className="mt-1 text-[11px] leading-snug text-ink-2">
+            これからの予約 <span className="whitespace-nowrap font-semibold text-ink num">{num(summary.upcomingNew.total)}件</span>
+            <span className="whitespace-nowrap text-muted">（3経路 {num(summary.upcomingNew.threeChannels)}件）</span>
+          </span>
+        ) : null}
         {canOpenSales ? (
           <span className="mt-auto inline-flex items-center gap-0.5 pt-2 text-[11px] font-semibold text-brand-700 dark:text-brand-300">
             媒体別の内訳と契約率<Icon name="chevron-right" size={12} />

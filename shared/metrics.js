@@ -221,6 +221,40 @@ export function findFirstVisits(receptions, month) {
   return out;
 }
 
+const byDateTime = (a, b) => byDate(a, b) || String(a.time || '').localeCompare(String(b.time || ''));
+
+/**
+ * これからの新規の予約（from〜to の「予約」の状態の受付）。店舗 × お客様ごとに いちばん早い 1件。
+ *   新規 = その店舗で会計の済んだ来店がまだ無いお客様の、区分 new の予約。
+ *          最初の予約（区分 new）をキャンセル・無断にして取り直した予約（区分が既存になる）も新規に数える
+ *   媒体はその予約の来店経由（無ければ区分 new の予約の来店経由）。サブスク課金・決済だけの受付は入れない
+ * @param {Array} receptions 正規化済みの受付（前の月も入れると、キャンセルの後に取り直した予約も新規とわかる）
+ * @param {{ from:string, to:string, shopIds?:Set<string>|null }} opts
+ * @returns {Array<{ r:Object, sourceName:string }>} 日付・時刻の順
+ */
+export function upcomingNewReservations(receptions, { from, to, shopIds = null }) {
+  const byKey = new Map();
+  for (const r of receptions || []) {
+    if (!r || !r.customerId || !r.date || r.billing) continue;
+    if (shopIds && !shopIds.has(r.shopId)) continue;
+    const key = `${r.shopId}|${r.customerId}`;
+    const list = byKey.get(key) || [];
+    list.push(r);
+    byKey.set(key, list);
+  }
+  const out = [];
+  for (const list of byKey.values()) {
+    list.sort(byDateTime);
+    const next = list.find((r) => r.status === 'reserved' && r.date >= from && r.date <= to);
+    if (!next) continue;
+    if (list.some((r) => r.status === 'completed' && r.date < next.date)) continue;
+    const firstNew = list.find((r) => r.customerClass === 'new');
+    if (next.customerClass !== 'new' && !(firstNew && firstNew.status !== 'completed')) continue;
+    out.push({ r: next, sourceName: next.sourceName || (firstNew && firstNew.sourceName) || '' });
+  }
+  return out.sort((a, b) => byDateTime(a.r, b.r));
+}
+
 /**
  * 合計を保ったまま日別の値を比例で配分し直す（整数。端数は大きい順に 1円ずつ）。
  * スタッフ別は SalonOne から日別の値が取れないため、受付履歴の日別の形で売上分析の合計に合わせる。

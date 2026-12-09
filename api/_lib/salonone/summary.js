@@ -10,7 +10,8 @@
 //   スタッフ                    … 所属店舗の合計 + 自分の行だけ
 // ============================================================
 
-import { computeMonth, combineShops, combineRetention, cashByDay, cashUnknownByDay } from '../../../shared/metrics.js';
+import { computeMonth, combineShops, combineRetention, cashByDay, cashUnknownByDay, upcomingNewReservations } from '../../../shared/metrics.js';
+import { upcomingBreakdown } from '../../../shared/newBreakdown.js';
 import {
   computeStaffIncentive, computeRetentionIncentive, paymentPeriodOf, sumPeriod, summarizeIncentive, rulesForStore,
 } from '../../../shared/incentive.js';
@@ -535,6 +536,16 @@ export async function buildSummary(staffCtx, { month, storeId, refresh, refreshO
   warnings.push(...dataWarnings(master, data));
   await saveSnapshots(master, appCtx, data, computed, [prevMonth, month], { shopIds: selectedShopIds, staffIds: relevant, alias: mapping.staffAlias });
 
+  // 今月これからの新規の予約（今日〜月末の「予約」の状態のもの。表示中の店舗。媒体ごとの件数）。当月だけ
+  const monthEnd = monthRange(month).to;
+  const upcomingNew = month === monthOf(data.asOf)
+    ? {
+      from: data.asOf,
+      to: monthEnd,
+      ...upcomingBreakdown(upcomingNewReservations(data.receptions, { from: data.asOf, to: monthEnd, shopIds: shopSet }), channelMap),
+    }
+    : null;
+
   return {
     mode: master.mode,
     month,
@@ -552,6 +563,7 @@ export async function buildSummary(staffCtx, { month, storeId, refresh, refreshO
     staffInScope: inScopeRows,
     me,
     sources: scope.role === 'staff' ? [] : curSel.sources,
+    upcomingNew,
     close: closeInfo,
     // 支給期間の系列店での契約の件数と、契約した店舗の SalonOne の契約と結びついていない件数（店長以上）
     cross: ownOnly ? null : {

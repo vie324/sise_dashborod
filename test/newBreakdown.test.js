@@ -1,8 +1,8 @@
 // 新規の内訳（媒体別の新規数・契約数・契約率）
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { newBreakdown, contractRatePct } from '../shared/newBreakdown.js';
-import { computeMonth, combineShops } from '../shared/metrics.js';
+import { newBreakdown, contractRatePct, upcomingBreakdown } from '../shared/newBreakdown.js';
+import { computeMonth, combineShops, upcomingNewReservations } from '../shared/metrics.js';
 
 const metrics = {
   newVisits: { hotpepper: 8, meta: 2, homepage: 0, minimo: 2, threads: 2, instagram: 8, referral: 0, other: 1 },
@@ -94,4 +94,45 @@ test('受付履歴からの集計とつながる（経路ごとの合計 = 来�
   assert.deepEqual(b.media[0].aliases, ['HPB']);
   assert.deepEqual(b.total, { visits: 5, contracts: 3, ratePct: 60 });
   assert.deepEqual({ visits: b.threeChannels.visits, contracts: b.threeChannels.contracts }, { visits: 3, contracts: 2 });
+});
+
+// ------------------------------------------------------------
+// 今月これからの新規予約（予約の状態の受付から。媒体ごとの件数）
+// ------------------------------------------------------------
+const res = (o) => ({
+  shopId: '101', customerId: 'c1', date: '2026-12-20', time: '10:00', status: 'reserved', customerClass: 'new', sourceName: 'ホットペッパー', billing: false, ...o,
+});
+
+test('これからの新規予約: 期間内の「予約」の新規だけ・お客様ごとに 1件・キャンセルの取り直しも新規', () => {
+  const list = upcomingNewReservations([
+    res({ customerId: 'a' }), // 数える
+    res({ customerId: 'a', date: '2026-12-27' }), // 同じお客様の 2件目は数えない
+    res({ customerId: 'b', customerClass: 'existing' }), // 既存のお客様の予約
+    res({ customerId: 'c', status: 'cancelled' }), // キャンセル
+    res({ customerId: 'd', date: '2026-12-08' }), // 今日より前（来なかった予約）
+    res({ customerId: 'e', date: '2027-01-05' }), // 来月
+    res({ customerId: 'f', status: 'completed', date: '2026-12-01' }), res({ customerId: 'f', date: '2026-12-21', customerClass: 'existing' }), // 来店済み
+    // 5日の新規の予約（Instagram）を当日キャンセルして取り直した（区分は既存・来店経由なし）→ 新規。媒体は最初の予約から
+    res({ customerId: 'g', date: '2026-12-05', status: 'cancelled', sourceName: 'Instagram' }), res({ customerId: 'g', date: '2026-12-22', customerClass: 'existing', sourceName: '' }),
+    res({ customerId: 'h', billing: true }), // サブスク課金・決済だけの受付
+    res({ customerId: 'i', shopId: '102' }), // 表示中ではない店舗
+    res({ customerId: 'j', date: '2026-12-09', time: '18:00', sourceName: '' }), // 今日の予約（来店経由なし）
+  ], { from: '2026-12-09', to: '2026-12-31', shopIds: new Set(['101']) });
+  assert.deepEqual(list.map((x) => [x.r.customerId, x.r.date, x.sourceName]), [
+    ['j', '2026-12-09', ''],
+    ['a', '2026-12-20', 'ホットペッパー'],
+    ['g', '2026-12-22', 'Instagram'],
+  ]);
+});
+
+test('これからの新規予約の内訳: 媒体ごとの件数（多い順）と 3経路の合計、媒体名と違う来店経由の名前', () => {
+  const b = upcomingBreakdown([
+    { sourceName: 'ホットペッパー' }, { sourceName: 'HPB' }, { sourceName: 'Instagram' }, { sourceName: 'Googleマップ' }, { sourceName: '' },
+  ], { HPB: 'hotpepper' });
+  assert.equal(b.total, 5);
+  assert.equal(b.threeChannels, 2);
+  assert.deepEqual(b.channels.map((c) => [c.key, c.count, c.incentive]), [['hotpepper', 2, true], ['other', 2, false], ['instagram', 1, false]]);
+  assert.deepEqual(b.channels[0].sources, [{ name: 'HPB', count: 1 }]);
+  assert.deepEqual(b.channels[1].sources, [{ name: 'Googleマップ', count: 1 }]);
+  assert.deepEqual(upcomingBreakdown([]), { total: 0, threeChannels: 0, channels: [] });
 });

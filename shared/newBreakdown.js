@@ -8,7 +8,7 @@
 //   - 来店経由ごとの数字は computeMonth の sources（SalonOne の名前のまま。表示中の店舗の分）
 // ============================================================
 
-import { CHANNELS, channelLabel } from './channels.js';
+import { CHANNELS, channelLabel, resolveChannel } from './channels.js';
 import { INCENTIVE_RULES } from './incentive-rules.js';
 
 const n = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
@@ -77,5 +77,35 @@ export function newBreakdown(metrics, sources = []) {
     threeChannels: { visits: threeVisits, contracts: threeContracts, ratePct: contractRatePct(threeContracts, threeVisits), labels: three.map(channelLabel) },
     media,
     sources: srcList,
+  };
+}
+
+/**
+ * これからの新規の予約の内訳（媒体ごとの件数）。売上分析・ホームの「今月これからの新規予約」
+ * @param {Array<{ sourceName:string }>} list shared/metrics.js の upcomingNewReservations の結果
+ * @param {Object} [channelMap] 来店経由 → 経路キー（設定の対応付け）
+ * @returns {{ total:number, threeChannels:number,
+ *   channels: Array<{ key:string, label:string, count:number, incentive:boolean, sources:Array<{ name:string, count:number }> }> }}
+ *   channels: 件数の多い順（同数は経路の並び順）。0件の媒体は出さない。sources は媒体名と違う来店経由の名前
+ */
+export function upcomingBreakdown(list, channelMap = {}) {
+  const three = INCENTIVE_RULES.newContract.channels;
+  const order = new Map(CHANNELS.map((c, i) => [c.key, i]));
+  const byKey = new Map();
+  for (const item of list || []) {
+    const name = String((item && item.sourceName) || '').trim();
+    const key = resolveChannel(name, channelMap);
+    const c = byKey.get(key) || { key, label: channelLabel(key), count: 0, incentive: three.includes(key), names: new Map() };
+    c.count += 1;
+    if (name && !sameName(name, c.label)) c.names.set(name, (c.names.get(name) || 0) + 1);
+    byKey.set(key, c);
+  }
+  const channels = [...byKey.values()]
+    .sort((a, b) => b.count - a.count || (order.get(a.key) ?? 99) - (order.get(b.key) ?? 99))
+    .map(({ names, ...c }) => ({ ...c, sources: [...names].map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count) }));
+  return {
+    total: channels.reduce((s, c) => s + c.count, 0),
+    threeChannels: channels.filter((c) => c.incentive).reduce((s, c) => s + c.count, 0),
+    channels,
   };
 }

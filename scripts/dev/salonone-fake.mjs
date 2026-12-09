@@ -91,6 +91,12 @@ function receptionRows(shopId, month) {
       row({ id: Number(`${p}08`), customer: 9004, day: 27, hm: '18:00', staff: 201, status: 'booked' }),
       // サブスクの来店だが SalonOne の消化額が 0円（継続管理の顧客一覧で 月2回プラン のお客様）
       row({ id: Number(`${p}09`), customer: 9005, day: 10, staff: 202, consumed: 0, amount: 0 }),
+      // 月の後半の新規の予約（今月これからの新規予約の確認用）: ホットペッパー・Instagram の新規、
+      // 5日の予約（ホットペッパー）を当日キャンセルした新規の取り直し（区分は既存）、当日キャンセルの新規（数えない）
+      row({ id: Number(`${p}10`), customer: nc(5), day: 20, hm: '11:00', staff: 201, cls: 'new', source: 'ホットペッパー', sourceId: 1, status: 'booked' }),
+      row({ id: Number(`${p}11`), customer: nc(6), day: 21, hm: '15:00', staff: 202, cls: 'new', source: 'Instagram', sourceId: 2, status: 'booked' }),
+      row({ id: Number(`${p}12`), customer: nc(3), day: 22, hm: '10:30', staff: 202, status: 'booked' }),
+      row({ id: Number(`${p}13`), customer: nc(7), day: 23, staff: 201, cls: 'new', source: 'ホットペッパー', sourceId: 1, status: 'cancelled', cancelType: 'same_day' }),
     ];
   }
   if (shopId === 102) {
