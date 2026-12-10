@@ -18,6 +18,7 @@
 // フローとの後方互換のため）。
 // ========================================
 
+import crypto from 'node:crypto';
 import { supabase } from './supabase.js';
 import { signToken, verifyToken, looksSigned } from './sign.js';
 import { expandStoreIdsWithAliases } from './stores.js';
@@ -207,6 +208,9 @@ export function isAdminOrOwner(staffCtx) {
 // ============================================================
 // sise_admin_session=<signed token by sign.js>  の cookie を発行・検証する。
 // 登録済みパスワード (bcrypt ハッシュ) と照合してから token 発行。
+//   「ログインしたままにする」（rm: 1）: 30日。画面を開くたびに（発行から 1日たっていれば）発行し直して延ばすので、
+//   その端末で月に 1度でも開いていればパスワードを聞かない。外した時（共用の端末など）は 12時間
+//   token には管理者パスワードの版（pv: ハッシュの要約）を入れ、パスワードを変えるとすべての端末のログインが切れる
 //
 // 環境変数:
 //   SISE_ADMIN_PASSWORD_HASH : bcrypt ハッシュ（ログインの検証用）
@@ -214,7 +218,18 @@ export function isAdminOrOwner(staffCtx) {
 // ============================================================
 
 const ADMIN_SESSION_COOKIE = 'sise_admin_session';
-const ADMIN_SESSION_TTL = 12 * 60 * 60; // 12 hours
+const ADMIN_SESSION_TTL = 12 * 60 * 60; // 12 hours（ログインしたままにしない時）
+export const ADMIN_REMEMBER_TTL = 30 * 24 * 60 * 60; // 30 days（ログインしたままにする時。使うたびに延びる）
+const ADMIN_RENEW_AFTER = 24 * 60 * 60; // 発行から 1日たったら、画面を開いた時に発行し直す
+
+/** 管理者パスワードの版（ハッシュの要約。パスワードを変えると変わり、それまでのログインは使えなくなる） */
+function adminPasswordVersion() {
+  const hash = process.env.SISE_ADMIN_PASSWORD_HASH || '';
+  return hash ? crypto.createHash('sha256').update(hash).digest('base64url').slice(0, 12) : '';
+}
+
+/** ログインの長さ（秒） */
+export const adminSessionTtl = (remember) => (remember ? ADMIN_REMEMBER_TTL : ADMIN_SESSION_TTL);
 export const REQUIRE_ADMIN_AUTH = String(process.env.REQUIRE_ADMIN_AUTH || 'false').toLowerCase() === 'true';
 
 // ざっくり Cookie ヘッダを name→value マップに parse する
@@ -234,8 +249,7 @@ export function parseCookies(req) {
 }
 
 // res に admin セッション cookie をセット（HttpOnly + Secure in production）
-export function setAdminSessionCookie(res, token) {
-  const maxAge = ADMIN_SESSION_TTL;
+export function setAdminSessionCookie(res, token, maxAge = ADMIN_SESSION_TTL) {
   const secure = process.env.NODE_ENV === 'production' ? '; Secure' : '';
   const cookie = `${ADMIN_SESSION_COOKIE}=${encodeURIComponent(token)}; Path=/; Max-Age=${maxAge}; HttpOnly; SameSite=Lax${secure}`;
   res.setHeader('Set-Cookie', cookie);
@@ -249,9 +263,9 @@ export function clearAdminSessionCookie(res) {
 }
 
 // 新規 admin セッション token を発行する（sign.js で HMAC 署名）。
-// payload: { sub: 'admin', iat, exp } だけを入れる。
-export function signAdminSession(username = 'admin') {
-  return signToken({ sub: 'admin', usr: username }, ADMIN_SESSION_TTL);
+// payload: { sub: 'admin', usr, rm（ログインしたままにする）, pv（パスワードの版）, iat, exp }
+export function signAdminSession(username = 'admin', { remember = false } = {}) {
+  return signToken({ sub: 'admin', usr: username, rm: remember ? 1 : 0, pv: adminPasswordVersion() }, adminSessionTtl(remember));
 }
 
 // cookie から admin セッションを検証する。
@@ -264,5 +278,20 @@ export function verifyAdminSession(req) {
   if (!v.ok) return { authenticated: false, reason: v.reason || 'invalid' };
   const p = v.payload || {};
   if (p.sub !== 'admin') return { authenticated: false, reason: 'wrong_subject' };
-  return { authenticated: true, username: p.usr || 'admin' };
+  // パスワードを変えた後は、それまでのログインを使わない（版を持たない前の形の token は、期限（12時間）まで使える）
+  if (p.pv !== undefined && p.pv !== adminPasswordVersion()) return { authenticated: false, reason: 'password_changed' };
+  return { authenticated: true, username: p.usr || 'admin', remember: p.rm === 1, iat: Number(p.iat) || 0 };
+}
+
+/**
+ * 「ログインしたままにする」のログインを延ばす（発行から 1日たっていれば 30日で発行し直す）。
+ * 画面を開いた時のセッションの確認（GET /api/db?table=auth）で呼ぶ
+ * @returns {boolean} 発行し直したか
+ */
+export function renewAdminSession(res, session) {
+  if (!res || !session || !session.authenticated || !session.remember) return false;
+  const now = Math.floor(Date.now() / 1000);
+  if (session.iat && now - session.iat < ADMIN_RENEW_AFTER) return false;
+  setAdminSessionCookie(res, signAdminSession(session.username, { remember: true }), ADMIN_REMEMBER_TTL);
+  return true;
 }

@@ -6,6 +6,8 @@ import {
   signAdminSession,
   setAdminSessionCookie,
   clearAdminSessionCookie,
+  renewAdminSession,
+  adminSessionTtl,
   isAdminOrOwner,
   REQUIRE_ADMIN_AUTH,
 } from '../_lib/auth.js';
@@ -252,13 +254,14 @@ async function dashConfigPost(body, staffCtx) {
 // ============================================================
 // POST /api/db?table=auth
 //   action: 'issueToken'     { staffId, ttlSeconds? }  → 署名付きURLトークン（管理者のみ）
-//           'login'          { password }              → HttpOnly cookie 発行
+//           'login'          { password, remember? }   → HttpOnly cookie 発行（remember: ログインしたままにする＝30日・使うたびに延びる）
 //           'logout'                                   → cookie 失効
 //           'session'                                  → 現在の認証状態
 //           'verifyPassword' { password }              → スタッフURLのパスワード照合
 //
 // GET /api/db?table=auth
 //   → { requiresAuth: bool, authenticated: bool, username? }
+//   「ログインしたままにする」のログインは、ここで（発行から 1日たっていれば）発行し直して延ばす
 //   スタッフURL（X-Staff-Token）のとき → { staff: { id, name, role, storeIds } }（今の DB の権限）
 //   画面はトークンの中身ではなくこの値で出し分けるので、ロールを変えても URL の再発行は不要
 // ============================================================
@@ -292,10 +295,11 @@ function sessionState(adminSession) {
   };
 }
 
-async function authGet(params, { staffCtx, adminSession }) {
+async function authGet(params, { res, staffCtx, adminSession }) {
   if (staffCtx && staffCtx.valid) {
     return { staff: { id: staffCtx.staffId, name: staffCtx.name, role: staffCtx.role, storeIds: staffCtx.storeIds || [] } };
   }
+  renewAdminSession(res, adminSession);
   return sessionState(adminSession);
 }
 
@@ -362,8 +366,10 @@ async function authPost(body, ctx) {
         return { error: 'パスワードが正しくありません' };
       }
       loginResetFailure();
-      setAdminSessionCookie(res, signAdminSession('admin'));
-      return { success: true, authenticated: true, username: 'admin' };
+      // ログインしたままにする（画面のチェック。送られない時は 12時間）
+      const remember = body.remember === true;
+      setAdminSessionCookie(res, signAdminSession('admin', { remember }), adminSessionTtl(remember));
+      return { success: true, authenticated: true, username: 'admin', remember };
     }
 
     case 'logout': {
