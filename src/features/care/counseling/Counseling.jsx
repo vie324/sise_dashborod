@@ -15,6 +15,10 @@ import { SheetCard, SheetPicker, sheetKey } from './SheetPanel.jsx';
 import Hearing from './Hearing.jsx';
 import { primaryLineFor } from './Simulation.jsx';
 import Presentation, { CHAPTERS, chapterStart } from './present/Presentation.jsx';
+import SketchLauncher from '../sketch/SketchLauncher.jsx';
+import SketchBoard from '../sketch/SketchBoard.jsx';
+import { cleanStrokes } from '../sketch/strokes.js';
+import { SKETCH_VIEWS } from '../sketch/views.js';
 
 // ============================================================
 // カウンセリング（新規のお客様）— スタッフの画面
@@ -26,17 +30,31 @@ import Presentation, { CHAPTERS, chapterStart } from './present/Presentation.jsx
 // 2. ヒアリング＆プラン診断: お悩みと施術後の評価 → 3つのおすすめプラン
 // 3. お客様に説明する: 全画面のご説明（コンセプト・改善のイメージ・プラン・特典・まとめ）を
 //    お客様に向けて見せる。章を選んで途中から始めることもできる
-// 途中で画面が再読み込みされても戻れるよう、選んだお客様とチェックはこの端末のタブの間だけ残す。
+// 4. 骨格図に書いて説明: カルテの骨格図（全身の正面・横・背中、頭の正面・横）に手書きで書き込む（../sketch/）
+// 途中で画面が再読み込みされても戻れるよう、選んだお客様とチェック・骨格図の書き込みはこの端末のタブの間だけ残す。
 // ============================================================
 
 const STORE_KEY = 'sise_counseling_store';
 const STATE_KEY = 'sise_counseling_state_v2';
+// 骨格図の書き込み（お客様ごと。別のお客様を選ぶと消える）{ guestId, views: { [図のid]: 線[] } }
+const SKETCH_KEY = 'sise_counseling_sketch_v1';
 /** フォームの回答への参照（一覧の 1行から。中身は fetchSheet で取り直す） */
 const sheetRef = (row) => (row ? { index: row.index, name: row.name, submittedAt: row.submittedAt || null } : null);
 /** スタッフが予約に付けた回答（予約の一覧の「シートあり」・お悩みの表示に使う） */
 const linkRef = (row) => ({ ...sheetRef(row), concerns: row.concerns || [] });
 // 改善のイメージで最初に見せる線（おすすめの「月4回 → 月2回に切替」と「施術1回のみ」）
 const DEFAULT_LINES = { l2: true, l6: true };
+
+/** このタブに残した骨格図の書き込み（同じお客様の分だけ） */
+function readSketches(guest) {
+  try {
+    const s = JSON.parse(sessionStorage.getItem(SKETCH_KEY) || 'null');
+    if (!s || typeof s !== 'object' || s.guestId !== (guest ? guest.id : null) || !s.views) return {};
+    return Object.fromEntries(SKETCH_VIEWS.map((v) => [v.id, cleanStrokes(s.views[v.id])]).filter(([, list]) => list.length));
+  } catch (_) {
+    return {};
+  }
+}
 
 function readState() {
   try {
@@ -103,6 +121,9 @@ export default function Counseling({ active = true, onOpenTool }) {
   const [overrideKey, setOverrideKey] = useState(saved.overrideKey || '');
   const [activeLines, setActiveLines] = useState(saved.activeLines || DEFAULT_LINES);
   const [presentAt, setPresentAt] = useState(null);
+  // 骨格図に書いて説明（開いている図・図ごとの書き込み）
+  const [sketchAt, setSketchAt] = useState(null);
+  const [sketches, setSketches] = useState(() => readSketches(saved.guest || null));
   const [refreshing, setRefreshing] = useState(false);
   // カウンセリングシート（Google フォームの店舗だけ）
   const [appliedSheet, setAppliedSheet] = useState(saved.appliedSheet || '');
@@ -148,6 +169,14 @@ export default function Counseling({ active = true, onOpenTool }) {
     return m;
   }, [links, visitRows]);
 
+  // 骨格図の書き込みもこのタブの間だけ残す（容量を超えたら残さない）
+  useEffect(() => {
+    try {
+      sessionStorage.setItem(SKETCH_KEY, JSON.stringify({ guestId: guest ? guest.id : null, views: sketches }));
+    } catch (_) { /* noop */ }
+  }, [guest, sketches]);
+  const changeSketch = useCallback((viewId, list) => setSketches((prev) => ({ ...prev, [viewId]: list })), []);
+
   // 選んだお客様とチェックをこのタブの間だけ残す
   useEffect(() => {
     try {
@@ -160,12 +189,13 @@ export default function Counseling({ active = true, onOpenTool }) {
     const name = g.customerName || '';
     setGuest(g);
     setCallName(familyName(name));
-    // 別のお客様に替えた時はチェックを消す
+    // 別のお客様に替えた時はチェックと骨格図の書き込みを消す
     if (!guest || guest.id !== g.id) {
       setConcerns({});
       setFeedbacks({});
       setOverrideKey('');
       setActiveLines(DEFAULT_LINES);
+      setSketches({});
     }
     shareCustomerName(name);
   };
@@ -192,6 +222,7 @@ export default function Counseling({ active = true, onOpenTool }) {
     setActiveLines(DEFAULT_LINES);
     setAppliedSheet('');
     setPicking(false);
+    setSketches({});
     shareCustomerName('');
   };
 
@@ -381,6 +412,8 @@ export default function Counseling({ active = true, onOpenTool }) {
 
       <Launcher onOpen={setPresentAt} ready={!!recommendation} />
 
+      <SketchLauncher sketches={sketches} onOpen={setSketchAt} />
+
       {/* いつでもご説明を始められるよう、画面の下に固定する（スマホは下のメニューの上） */}
       <div className="no-print sticky bottom-[calc(76px_+_env(safe-area-inset-bottom))] z-30 lg:bottom-4">
         <div className="flex items-center gap-2 rounded-2xl border border-line bg-surface/95 p-2 pl-3 shadow-pop backdrop-blur sm:gap-3 sm:pl-4">
@@ -398,6 +431,10 @@ export default function Counseling({ active = true, onOpenTool }) {
       </div>
 
       {presentAt ? <Presentation startAt={presentAt} ctx={ctx} onClose={() => setPresentAt(null)} /> : null}
+      {sketchAt ? (
+        <SketchBoard startView={sketchAt} sketches={sketches} onChange={changeSketch} onClose={() => setSketchAt(null)}
+          guestName={name} date={today} />
+      ) : null}
     </div>
   );
 }
