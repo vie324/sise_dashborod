@@ -63,6 +63,36 @@ test.describe('基本起動', () => {
     await expect(open.locator('span[title^="書き込み"]')).toHaveText('1');
   });
 
+  test('骨格図の「まとめて」: 図のまわりの余白に書ける・拡大と全体に戻すができる', async ({ page }) => {
+    await page.addInitScript(() => { try { localStorage.setItem('sise_care_tool', 'counseling'); } catch (_) { /* noop */ } });
+    await page.goto('/#/care');
+    const open = page.getByRole('button', { name: '全身（正面・横・背中）に書き込む' });
+    const login = page.getByRole('heading', { name: '管理者ログイン' });
+    await expect(open.or(login)).toBeVisible({ timeout: 20000 });
+    test.skip(await login.isVisible(), '管理者ログインが必要な環境');
+    await open.click();
+    const canvas = page.getByRole('img', { name: '全身（正面・横・背中）に書き込む' });
+    await expect(canvas).toBeVisible();
+    // 画面の左上の隅（図の外の余白）に書く
+    const box = await canvas.boundingBox();
+    await page.mouse.move(box.x + box.width * 0.03, box.y + box.height * 0.04);
+    await page.mouse.down();
+    await page.mouse.move(box.x + box.width * 0.1, box.y + box.height * 0.08, { steps: 8 });
+    await page.mouse.up();
+    await expect(page.getByRole('button', { name: '元に戻す' })).toBeEnabled();
+    const saved = await page.evaluate(() => JSON.parse(sessionStorage.getItem('sise_counseling_sketch_v1')));
+    const [x, y] = saved.views['body-all'][0].points[0];
+    expect(x < 0 || y < 0).toBe(true); // 図の並びの外（余白）の点として残る
+    const reset = page.getByRole('button', { name: '全体を表示' });
+    await expect(reset).toHaveText('100%');
+    await page.getByRole('button', { name: '拡大' }).click();
+    await expect(reset).toHaveText('150%');
+    await reset.click();
+    await expect(reset).toHaveText('100%');
+    await page.getByRole('button', { name: '骨格図を閉じる' }).click();
+    await expect(open.locator('span[title^="書き込み"]')).toHaveText('1');
+  });
+
   test('ビルド成果物 (JS / CSS) が配信される', async ({ request }) => {
     const js = await request.get('/assets/app.js');
     expect(js.status()).toBe(200);

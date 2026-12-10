@@ -18,7 +18,7 @@ import Presentation, { CHAPTERS, chapterStart } from './present/Presentation.jsx
 import SketchLauncher from '../sketch/SketchLauncher.jsx';
 import SketchBoard from '../sketch/SketchBoard.jsx';
 import { cleanStrokes } from '../sketch/strokes.js';
-import { SKETCH_VIEWS } from '../sketch/views.js';
+import { SKETCH_PAGES, pageLayout } from '../sketch/pages.js';
 
 // ============================================================
 // カウンセリング（新規のお客様）— スタッフの画面
@@ -30,13 +30,15 @@ import { SKETCH_VIEWS } from '../sketch/views.js';
 // 2. ヒアリング＆プラン診断: お悩みと施術後の評価 → 3つのおすすめプラン
 // 3. お客様に説明する: 全画面のご説明（コンセプト・改善のイメージ・プラン・特典・まとめ）を
 //    お客様に向けて見せる。章を選んで途中から始めることもできる
-// 4. 骨格図に書いて説明: カルテの骨格図（全身の正面・横・背中、頭の正面・横）に手書きで書き込む（../sketch/）
+// 4. 骨格図に書いて説明: カルテの骨格図（全身の正面・横・背中、頭の正面・横。全身・頭をまとめて並べても）に
+//    手書きで書き込む。図のまわりの余白にも書け、拡大もできる（../sketch/）
 // 途中で画面が再読み込みされても戻れるよう、選んだお客様とチェック・骨格図の書き込みはこの端末のタブの間だけ残す。
 // ============================================================
 
 const STORE_KEY = 'sise_counseling_store';
 const STATE_KEY = 'sise_counseling_state_v2';
-// 骨格図の書き込み（お客様ごと。別のお客様を選ぶと消える）{ guestId, views: { [図のid]: 線[] } }
+// 骨格図の書き込み（お客様ごと。別のお客様を選ぶと消える）{ guestId, views: { [ページのid]: 線[] } }
+// （ページ: ../sketch/pages.js。図 1つのページの id は図の id と同じで、余白に書けなかった頃の書き込みもそのまま読める）
 const SKETCH_KEY = 'sise_counseling_sketch_v1';
 /** フォームの回答への参照（一覧の 1行から。中身は fetchSheet で取り直す） */
 const sheetRef = (row) => (row ? { index: row.index, name: row.name, submittedAt: row.submittedAt || null } : null);
@@ -50,7 +52,7 @@ function readSketches(guest) {
   try {
     const s = JSON.parse(sessionStorage.getItem(SKETCH_KEY) || 'null');
     if (!s || typeof s !== 'object' || s.guestId !== (guest ? guest.id : null) || !s.views) return {};
-    return Object.fromEntries(SKETCH_VIEWS.map((v) => [v.id, cleanStrokes(s.views[v.id])]).filter(([, list]) => list.length));
+    return Object.fromEntries(SKETCH_PAGES.map((p) => [p.id, cleanStrokes(s.views[p.id], pageLayout(p).bounds)]).filter(([, list]) => list.length));
   } catch (_) {
     return {};
   }
@@ -121,7 +123,7 @@ export default function Counseling({ active = true, onOpenTool }) {
   const [overrideKey, setOverrideKey] = useState(saved.overrideKey || '');
   const [activeLines, setActiveLines] = useState(saved.activeLines || DEFAULT_LINES);
   const [presentAt, setPresentAt] = useState(null);
-  // 骨格図に書いて説明（開いている図・図ごとの書き込み）
+  // 骨格図に書いて説明（開いているページ・ページごとの書き込み）
   const [sketchAt, setSketchAt] = useState(null);
   const [sketches, setSketches] = useState(() => readSketches(saved.guest || null));
   const [refreshing, setRefreshing] = useState(false);
@@ -175,7 +177,7 @@ export default function Counseling({ active = true, onOpenTool }) {
       sessionStorage.setItem(SKETCH_KEY, JSON.stringify({ guestId: guest ? guest.id : null, views: sketches }));
     } catch (_) { /* noop */ }
   }, [guest, sketches]);
-  const changeSketch = useCallback((viewId, list) => setSketches((prev) => ({ ...prev, [viewId]: list })), []);
+  const changeSketch = useCallback((pageId, list) => setSketches((prev) => ({ ...prev, [pageId]: list })), []);
 
   // 選んだお客様とチェックをこのタブの間だけ残す
   useEffect(() => {
@@ -432,7 +434,7 @@ export default function Counseling({ active = true, onOpenTool }) {
 
       {presentAt ? <Presentation startAt={presentAt} ctx={ctx} onClose={() => setPresentAt(null)} /> : null}
       {sketchAt ? (
-        <SketchBoard startView={sketchAt} sketches={sketches} onChange={changeSketch} onClose={() => setSketchAt(null)}
+        <SketchBoard startPage={sketchAt} sketches={sketches} onChange={changeSketch} onClose={() => setSketchAt(null)}
           guestName={name} date={today} />
       ) : null}
     </div>
