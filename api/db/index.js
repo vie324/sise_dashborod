@@ -280,8 +280,10 @@ function loginRateLimit() {
 }
 function loginRecordFailure() {
   const now = Date.now();
-  const entry = _loginFailures.get('admin') || { count: 0, blockedUntil: 0 };
-  entry.count = (entry.blockedUntil > now ? entry.count : 0) + 1;
+  let entry = _loginFailures.get('admin') || { count: 0, blockedUntil: 0 };
+  // 前のロック（1分）が明けていたら数え直す（ロックされたことが無い間は数え続ける。5回で 1分ロック）
+  if (entry.blockedUntil && entry.blockedUntil <= now) entry = { count: 0, blockedUntil: 0 };
+  entry.count += 1;
   if (entry.count >= 5) { entry.blockedUntil = now + 60 * 1000; entry.count = 0; }
   _loginFailures.set('admin', entry);
 }

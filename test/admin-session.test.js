@@ -104,3 +104,23 @@ test('管理者パスワードを変えると、それまでのログインは�
     process.env.SISE_ADMIN_PASSWORD_HASH = before;
   }
 });
+
+test('管理者ログイン: 5回まちがえると 1分は試せない（正しいパスワードでも）。1分たてば試せる', async () => {
+  const realNow = Date.now;
+  const start = Date.parse('2026-12-02T10:00:00Z');
+  const attempt = async (password) => {
+    const res = fakeRes();
+    await dbHandler({ method: 'POST', query: { table: 'auth' }, headers: {}, body: { action: 'login', password } }, res);
+    return res.body;
+  };
+  try {
+    Date.now = () => start;
+    for (let i = 0; i < 5; i += 1) assert.match((await attempt(`wrong-${i}`)).error, /正しくありません/);
+    const blocked = await attempt(PASSWORD);
+    assert.match(blocked.error, /試行回数の上限/);
+    Date.now = () => start + 61 * 1000;
+    assert.equal((await attempt(PASSWORD)).success, true);
+  } finally {
+    Date.now = realNow;
+  }
+});

@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import bcrypt from 'bcryptjs';
 import { supabase } from './supabase.js';
 import { isAdminOrOwner } from './auth.js';
 import { normalizeRole, isKnownRole, isOwnerRole, isStoreManagerRole } from '../../shared/roles.js';
@@ -8,13 +9,49 @@ import { normalizeRole, isKnownRole, isOwnerRole, isStoreManagerRole } from '../
 // ------------------------------------------------------------
 // パスワードはレスポンスに含めない（hasPassword だけ返す）。
 // 照合はサーバー側の auth.verifyPassword で行う。
+// パスワードは bcrypt のハッシュで保存する（DB を見られてもパスワードはわからない）。
+// 前の形（そのままの文字）で残っているものは、照合できた時と、管理者・オーナーがスタッフ一覧を開いた時にハッシュに置き換える。
 // 参照範囲: 管理者・オーナー = 全員 / 店長・マネージャー = 同じ店舗のスタッフ / スタッフ = 自分のみ
 // 変更: 管理者・オーナーのみ
 // ロールは shared/roles.js の 4つ（旧「本部 headquarter」はオーナーとして返す）
 // ============================================================
 
+const BCRYPT_ROUNDS = 10;
+const BCRYPT_RE = /^\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$/;
+/** 保存してある値が bcrypt のハッシュか（そうでなければ前の形のそのままの文字） */
+export const isPasswordHash = (v) => BCRYPT_RE.test(String(v || ''));
+
+/** 保存する値（空ならパスワード無し） */
+async function passwordToStore(v) {
+  const s = String(v == null ? '' : v);
+  return s ? bcrypt.hash(s, BCRYPT_ROUNDS) : '';
+}
+
+/** 前の形のパスワードをハッシュに置き換える（その間に別の値に変わっていたら置き換えない） */
+async function upgradeLegacyPassword(staffId, plain) {
+  try {
+    const { error } = await supabase.from('staff').update({ password: await passwordToStore(plain) }).eq('id', staffId).eq('password', plain);
+    if (error) throw error;
+  } catch (e) {
+    console.warn('[staff] パスワードのハッシュへの置き換えに失敗:', e && e.message ? e.message : e);
+  }
+}
+
+/** 前の形（そのままの文字）のパスワードをまとめてハッシュにする（1回に 20人まで） */
+async function upgradeLegacyPasswords() {
+  const { data, error } = await supabase.from('staff').select('id, password');
+  if (error) throw error;
+  const legacy = (data || []).filter((r) => r.password && !isPasswordHash(r.password)).slice(0, 20);
+  for (const r of legacy) await upgradeLegacyPassword(r.id, String(r.password));
+  return legacy.length;
+}
+
 export async function staffGet(params, staffCtx) {
   const includeInactive = params.includeInactive === 'true' || params.includeInactive === '1';
+  // 管理者・オーナーが一覧を開いた時に、前の形のパスワードをハッシュに置き換える（失敗しても一覧は返す）
+  if (isAdminOrOwner(staffCtx)) {
+    try { await upgradeLegacyPasswords(); } catch (e) { console.warn('[staff] パスワードの置き換えを確認できません:', e && e.message ? e.message : e); }
+  }
 
   let query = supabase.from('staff').select('id, name, role, status, password, created_at').order('created_at');
   if (!includeInactive) query = query.eq('status', 'active');
@@ -84,8 +121,8 @@ async function staffSaveAll(staffArr) {
       status: s.status || 'active',
       created_at: s.createdAt || new Date().toISOString()
     };
-    // パスワードは明示的に渡された時だけ更新する（未指定で既存を消さない）
-    if (s.password !== undefined) row.password = s.password || '';
+    // パスワードは明示的に渡された時だけ更新する（未指定で既存を消さない）。ハッシュにして保存する
+    if (s.password !== undefined) row.password = await passwordToStore(s.password);
     const { error } = await supabase.from('staff').upsert(row, { onConflict: 'id' });
     if (error) throw error;
     if (s.storeIds !== undefined) await replaceStaffStores(s.id, s.storeIds);
@@ -101,7 +138,7 @@ async function staffUpdate(staffId, updates) {
     if (!isKnownRole(updates.role)) return { error: '不正なロールです' };
     dbUpdates.role = normalizeRole(updates.role);
   }
-  if (updates.password !== undefined) dbUpdates.password = updates.password || '';
+  if (updates.password !== undefined) dbUpdates.password = await passwordToStore(updates.password);
   if (updates.status !== undefined) dbUpdates.status = updates.status;
 
   if (Object.keys(dbUpdates).length > 0) {
@@ -134,11 +171,20 @@ export async function verifyStaffPassword(staffId, password) {
   if (!data || data.status === 'inactive') return { ok: false, error: 'スタッフが見つかりません' };
   const expected = String(data.password || '');
   if (!expected) return { ok: true };
-  const a = Buffer.from(String(password || ''));
-  const b = Buffer.from(expected);
-  const ok = a.length === b.length && crypto.timingSafeEqual(a, b);
+  const input = String(password || '');
+  let ok = false;
+  if (isPasswordHash(expected)) {
+    try { ok = await bcrypt.compare(input, expected); } catch (_) { ok = false; }
+  } else {
+    // 前の形（そのままの文字）。照合できたらハッシュに置き換える
+    const a = Buffer.from(input);
+    const b = Buffer.from(expected);
+    ok = a.length === b.length && crypto.timingSafeEqual(a, b);
+    if (ok) await upgradeLegacyPassword(staffId, expected);
+  }
   if (ok) { _pwFailures.delete(staffId); return { ok: true }; }
-  const entry = f && f.blockedUntil <= now ? { count: 0, blockedUntil: 0 } : (f || { count: 0, blockedUntil: 0 });
+  // 前のロック（1分）が明けていたら数え直す（ロックされたことが無い間は数え続ける）
+  const entry = f && f.blockedUntil && f.blockedUntil <= now ? { count: 0, blockedUntil: 0 } : (f || { count: 0, blockedUntil: 0 });
   entry.count += 1;
   if (entry.count >= 5) { entry.blockedUntil = now + 60 * 1000; entry.count = 0; }
   _pwFailures.set(staffId, entry);
