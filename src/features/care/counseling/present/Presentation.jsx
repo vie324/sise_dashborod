@@ -59,8 +59,8 @@ function exitFullscreen() {
   try { return Promise.resolve(fn.call(document)); } catch (e) { return Promise.reject(e); }
 }
 
-/** 開いている間は画面を消さない（Screen Wake Lock。対応していなければ何もしない） */
-function useWakeLock(active) {
+/** 開いている間は画面を消さない（Screen Wake Lock。対応していなければ何もしない）。骨格図の書き込みでも使う */
+export function useWakeLock(active) {
   useEffect(() => {
     if (!active || !('wakeLock' in navigator)) return undefined;
     let lock = null;

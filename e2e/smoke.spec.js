@@ -43,6 +43,26 @@ test.describe('基本起動', () => {
     await expect(page.getByRole('heading', { name: '理由ごとの人数' })).toBeVisible({ timeout: 20000 });
   });
 
+  test('施術ツールの骨格図に書き込める（書く → 元に戻すが使える → 閉じると書き込みの数が出る）', async ({ page }) => {
+    await page.addInitScript(() => { try { localStorage.setItem('sise_care_tool', 'counseling'); } catch (_) { /* noop */ } });
+    await page.goto('/#/care');
+    const open = page.getByRole('button', { name: '全身（正面）に書き込む' });
+    const login = page.getByRole('heading', { name: '管理者ログイン' });
+    await expect(open.or(login)).toBeVisible({ timeout: 20000 });
+    test.skip(await login.isVisible(), '管理者ログインが必要な環境');
+    await open.click();
+    const canvas = page.getByRole('img', { name: '全身（正面）に書き込む' });
+    await expect(canvas).toBeVisible();
+    const box = await canvas.boundingBox();
+    await page.mouse.move(box.x + box.width * 0.3, box.y + box.height * 0.3);
+    await page.mouse.down();
+    await page.mouse.move(box.x + box.width * 0.6, box.y + box.height * 0.4, { steps: 8 });
+    await page.mouse.up();
+    await expect(page.getByRole('button', { name: '元に戻す' })).toBeEnabled();
+    await page.getByRole('button', { name: '骨格図を閉じる' }).click();
+    await expect(open.locator('span[title^="書き込み"]')).toHaveText('1');
+  });
+
   test('ビルド成果物 (JS / CSS) が配信される', async ({ request }) => {
     const js = await request.get('/assets/app.js');
     expect(js.status()).toBe(200);
@@ -98,6 +118,14 @@ test.describe('API smoke', () => {
 });
 
 test.describe('静的アセット', () => {
+  test('骨格図（カルテの図 5枚）が配信される', async ({ request }) => {
+    for (const name of ['body-front', 'body-side', 'body-back', 'head-front', 'head-side']) {
+      const resp = await request.get(`/images/karte/${name}.png`);
+      expect(resp.status(), name).toBe(200);
+      expect(resp.headers()['content-type']).toContain('image/png');
+    }
+  });
+
   test('PWA アイコン 192/512 が配信される', async ({ request }) => {
     const r192 = await request.get('/images/icon-192.png');
     expect(r192.status()).toBe(200);
