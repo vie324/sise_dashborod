@@ -23,7 +23,7 @@ export function dismissToast(id) {
   emitToasts();
 }
 
-const TOAST_STYLE = {
+export const TOAST_STYLE = {
   success: { icon: 'circle-check', cls: 'text-[#0f7a14] dark:text-[#5fd36a]' },
   error: { icon: 'circle-alert', cls: 'text-[#c43434] dark:text-[#f08a8a]' },
   warning: { icon: 'triangle-alert', cls: 'text-[#b07a00] dark:text-[#f6c75a]' },

@@ -62,8 +62,13 @@ function GateLayout({ icon, title, subtitle, children }) {
   );
 }
 
-function PasswordForm({ submitLabel, onSubmit }) {
+/**
+ * パスワードの入力。rememberLabel があれば「この端末ではしばらくパスワードを聞かない」のチェックを出す（最初はチェックあり）
+ * onSubmit(password, remember) → エラーの文（成功なら null）
+ */
+function PasswordForm({ submitLabel, onSubmit, rememberLabel = '', rememberHint = '' }) {
   const [password, setPassword] = useState('');
+  const [remember, setRemember] = useState(true);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const submit = async (e) => {
@@ -71,7 +76,7 @@ function PasswordForm({ submitLabel, onSubmit }) {
     if (!password || busy) return;
     setBusy(true);
     setError('');
-    const err = await onSubmit(password);
+    const err = await onSubmit(password, !!rememberLabel && remember);
     setBusy(false);
     if (err) { setError(err); setPassword(''); }
   };
@@ -80,6 +85,16 @@ function PasswordForm({ submitLabel, onSubmit }) {
       <label className="field-label" htmlFor="gate-pw">パスワード</label>
       <Input id="gate-pw" type="password" autoComplete="current-password" autoFocus value={password} onChange={(e) => setPassword(e.target.value)} aria-invalid={error ? 'true' : undefined} />
       {error ? <p className="mt-2 flex items-center gap-1 text-xs font-medium text-[#b42323] dark:text-[#f08a8a]"><Icon name="circle-alert" size={13} />{error}</p> : null}
+      {rememberLabel ? (
+        <div className="mt-3 flex min-h-[44px] items-start gap-2.5">
+          <input id="gate-remember" type="checkbox" className="mt-1 h-4 w-4 shrink-0 cursor-pointer accent-[var(--chart-sales)]" checked={remember}
+            onChange={(e) => setRemember(e.target.checked)} aria-describedby={rememberHint ? 'gate-remember-hint' : undefined} />
+          <div className="min-w-0">
+            <label htmlFor="gate-remember" className="cursor-pointer text-[13px] font-semibold text-ink">{rememberLabel}</label>
+            {rememberHint ? <p id="gate-remember-hint" className="mt-0.5 text-xs text-muted">{rememberHint}</p> : null}
+          </div>
+        </div>
+      ) : null}
       <Button type="submit" variant="primary" className="mt-4 w-full" loading={busy} disabled={!password}>{submitLabel}</Button>
     </form>
   );
@@ -88,27 +103,58 @@ function PasswordForm({ submitLabel, onSubmit }) {
 function AdminLogin({ onSuccess }) {
   return (
     <GateLayout icon="shield-check" title="管理者ログイン" subtitle="si'se ダッシュボード">
-      <PasswordForm submitLabel="ログイン" onSubmit={async (password) => {
-        const r = await dbPost('auth', { action: 'login', password });
-        if (r && r.success) { onSuccess(); return null; }
-        return (r && r.error) || 'ログインに失敗しました';
-      }} />
+      <PasswordForm submitLabel="ログイン"
+        rememberLabel="この端末ではログインしたままにする"
+        rememberHint="30日間パスワードを聞きません（使うたびに延びます）。共用の端末ではチェックを外してください"
+        onSubmit={async (password, remember) => {
+          const r = await dbPost('auth', { action: 'login', password, remember });
+          if (r && r.success) { onSuccess(); return null; }
+          return (r && r.error) || 'ログインに失敗しました';
+        }} />
     </GateLayout>
   );
+}
+
+// スタッフURLのパスワード: 開いたことをこの端末に覚えておく
+//   「しばらく聞かない」: localStorage に 30日（開くたびに延びる）/ 外した時: このタブの間だけ（sessionStorage）
+const STAFF_UNLOCK_KEY = 'sise_pw_verified';
+const STAFF_UNLOCK_DAYS = 30;
+
+function rememberStaffUnlock(staffId, remember) {
+  try {
+    if (remember) localStorage.setItem(STAFF_UNLOCK_KEY, JSON.stringify({ staffId, until: Date.now() + STAFF_UNLOCK_DAYS * 86400000 }));
+    else localStorage.removeItem(STAFF_UNLOCK_KEY);
+    sessionStorage.setItem(STAFF_UNLOCK_KEY, staffId);
+  } catch (_) { /* noop */ }
+}
+
+function isStaffUnlocked(staffId) {
+  try {
+    if (sessionStorage.getItem(STAFF_UNLOCK_KEY) === staffId) return true;
+    const saved = JSON.parse(localStorage.getItem(STAFF_UNLOCK_KEY) || 'null');
+    if (saved && saved.staffId === staffId && Number(saved.until) > Date.now()) {
+      rememberStaffUnlock(staffId, true); // 開くたびに延ばす
+      return true;
+    }
+  } catch (_) { /* noop */ }
+  return false;
 }
 
 function StaffPasswordLock({ onUnlock }) {
   return (
     <GateLayout icon="lock" title="パスワード入力" subtitle={`${currentAccess.name} さんのページです`}>
-      <PasswordForm submitLabel="開く" onSubmit={async (password) => {
-        const r = await dbPost('auth', { action: 'verifyPassword', password });
-        if (r && r.success) {
-          try { sessionStorage.setItem('sise_pw_verified', currentAccess.staffId); } catch (_) { /* noop */ }
-          onUnlock();
-          return null;
-        }
-        return (r && r.error) || 'パスワードが正しくありません';
-      }} />
+      <PasswordForm submitLabel="開く"
+        rememberLabel="この端末ではしばらくパスワードを聞かない"
+        rememberHint="30日間パスワードを聞きません（開くたびに延びます）。共用の端末ではチェックを外してください"
+        onSubmit={async (password, remember) => {
+          const r = await dbPost('auth', { action: 'verifyPassword', password });
+          if (r && r.success) {
+            rememberStaffUnlock(currentAccess.staffId, remember);
+            onUnlock();
+            return null;
+          }
+          return (r && r.error) || 'パスワードが正しくありません';
+        }} />
     </GateLayout>
   );
 }
@@ -196,10 +242,7 @@ function Main({ adminSession }) {
 
 export default function App() {
   const [auth, setAuth] = useState(() => ({ loading: !currentAccess, requiresAuth: false, authenticated: false }));
-  const [unlocked, setUnlocked] = useState(() => {
-    if (!currentAccess || !currentAccess.hasPassword) return true;
-    try { return sessionStorage.getItem('sise_pw_verified') === currentAccess.staffId; } catch (_) { return false; }
-  });
+  const [unlocked, setUnlocked] = useState(() => !currentAccess || !currentAccess.hasPassword || isStaffUnlocked(currentAccess.staffId));
   const [invalidReason, setInvalidReason] = useState(currentAccess && currentAccess.invalid ? 'token_invalid' : '');
   // スタッフURL: サーバーに今の権限を聞いてから表示する（無効な URL はここで 401 になり案内を出す）
   const [checkingStaff, setCheckingStaff] = useState(() => !!currentAccess && !currentAccess.invalid);
