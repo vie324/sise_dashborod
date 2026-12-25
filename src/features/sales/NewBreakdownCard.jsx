@@ -4,7 +4,9 @@
 // 左: 新規の内訳 … 媒体ごとの新規数と構成比（いちばん多い媒体を全幅にした横棒）
 // 右: 媒体別の契約率 … 0〜100% のメーター。縦線は全体の契約率。先頭は 3経路の合計（新規契約インセンティブの判定）
 // 下: 来店経由（SalonOne の名前のまま）ごとの表
-// 数字は受付履歴から媒体（経路）ごとに数えたもの。インセンティブの判定と同じ（shared/newBreakdown.js）
+// 数字は受付履歴から媒体（経路）ごとに数えたもの。インセンティブの判定と同じ（shared/newBreakdown.js）。
+// 新規は SalonOne の「初回来店」の印の付いた受付で、売上分析の新規数と同じ数え方（shared/metrics.js の findFirstVisits）。
+// SalonOne のマーケティングの「概要」「新規管理」は予約を受け付けた月で数える別の数え方なので、人数は一致しない
 // ============================================================
 import { Card } from '../../ui/primitives.jsx';
 import { Meter } from '../../ui/stats.jsx';
@@ -15,6 +17,7 @@ import { isAdminLike } from '../../lib/access.js';
 import { navigate } from '../../app/router.js';
 import { newBreakdown } from '../../../shared/newBreakdown.js';
 
+const md = (date) => `${Number(date.slice(5, 7))}/${Number(date.slice(8, 10))}`;
 const persons = (v) => `${num(v)}名`;
 /** 「その他」に入った来店経由の名前（多いときは 2つ + ほか N） */
 const aliasText = (list) => (list.length <= 2 ? list.join('・') : `${list.slice(0, 2).join('・')} ほか${list.length - 2}`);
@@ -90,8 +93,14 @@ function RateList({ media, total, three }) {
   );
 }
 
+/** 会計が済んでいないまま日が過ぎた新規の予約（店舗と日付。多い時は 6件まで） */
+function openText(list, showStore) {
+  const dates = list.flatMap((x) => x.dates.map((d) => (showStore ? `${x.storeName} ${md(d)}` : md(d))));
+  return dates.length <= 6 ? dates.join('・') : `${dates.slice(0, 6).join('・')} ほか${dates.length - 6}名`;
+}
+
 /**
- * @param {{ data: Object, id?: string }} props data = 売上分析のサマリ（store・sources）
+ * @param {{ data: Object, id?: string }} props data = 売上分析のサマリ（store・sources・openNew）
  */
 export default function NewBreakdownCard({ data, id }) {
   const s = data.store;
@@ -99,6 +108,8 @@ export default function NewBreakdownCard({ data, id }) {
   const { total } = b;
   const visitsDiffer = s.newCount != null && s.newCount !== total.visits;
   const contractsDiffer = s.purchaseCount != null && s.purchaseCount !== total.contracts;
+  const open = (data.openNew || []).filter((x) => x.month === data.month);
+  const openCount = open.reduce((sum, x) => sum + x.dates.length, 0);
   return (
     <Card id={id} className="scroll-mt-20" title="新規の内訳と媒体別の契約率" icon="user-plus"
       subtitle="SalonOne の来店経由を媒体にまとめて集計（インセンティブの判定と同じ数字）">
@@ -119,11 +130,21 @@ export default function NewBreakdownCard({ data, id }) {
         </div>
       </div>
       <div className="mt-4 space-y-1.5 text-xs leading-relaxed text-muted">
+        <p>
+          新規は、初めて来店した日の月に数えます。SalonOne の売上分析の新規数と、マーケティング &gt; 受付履歴 の「新規来店数（来店日）」（媒体で絞れます）と同じ数字です。
+          マーケティングの「概要」「新規管理」は、予約を受け付けた月で数えるため（受付分）、人数が違います。
+        </p>
         <p>契約は、2回目以降の来店で契約した分も初回来店の月に数えます。そのため、あとから契約率が上がることがあります。</p>
+        {openCount ? (
+          <p>
+            会計が済んでいない予約のまま、新規に数えているお客様が {persons(openCount)}います（{openText(open, data.stores.length > 1)}）。
+            SalonOne は来店の時刻を過ぎた初回の予約を新規に数えます。来店していないお客様は、SalonOne でキャンセルにすると新規から外れます。
+          </p>
+        ) : null}
         {visitsDiffer || contractsDiffer ? (
           <p>
             SalonOne の{visitsDiffer ? `新規数（${persons(s.newCount)}）` : ''}{visitsDiffer && contractsDiffer ? '・' : ''}{contractsDiffer ? `契約数（${num(s.purchaseCount)}件）` : ''}と少し違うのは、
-            この内訳を受付履歴の「区分」から数えているためです（「既存顧客として扱う」にしたお客様など）。インセンティブの判定はこの内訳の数字を使います。
+            この内訳を受付履歴の 1件ずつから数えているためです（プランの記録が受付に無い契約・取得した時刻の差など）。インセンティブの判定はこの内訳の数字を使います。
           </p>
         ) : null}
       </div>

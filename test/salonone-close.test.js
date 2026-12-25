@@ -111,6 +111,32 @@ test('支給期間の確定: 期間が終わってから・確認事項があれ
   assert.equal(saved.data.value.history[0].reopenedBy, 'オーナー');
 });
 
+test('支給期間の確定: 会計が済んでいないまま新規に数えている予約があれば、店舗と人数を知らせて確かめる', async () => {
+  at('2027-01-05T12:00:00+09:00');
+  const base = fakeFetch(calls);
+  globalThis.fetch = async (input, init) => {
+    const url = new URL(String(input));
+    const res = await base(input, init);
+    if (!url.pathname.endsWith('/marketing/reception-history') || url.searchParams.get('shop_id') !== '102' || url.searchParams.get('cursor')) return res;
+    const body = await res.json();
+    const month = url.searchParams.get('from').slice(0, 7);
+    if (month !== '2026-12') return new Response(JSON.stringify(body), { status: 200 });
+    for (const [i, day] of ['11', '18'].entries()) {
+      body.data.push({
+        appointment_id: 991000 + i, shop_id: 102, customer_id: 97120 + i, reserved_at: `${month}-${day}T11:00:00+09:00`, status: 'booked', staff_id: 203, staff_name: '田中 大輔',
+        visit_source_name: 'ホットペッパー', classification: 'new', is_first_visit: true, joined: false, plans: [], amount: 0, consumed_amount: 0, payment_method_name: null, payment_splits: [],
+      });
+    }
+    return new Response(JSON.stringify(body), { status: 200 });
+  };
+  const r = await summary.closePeriod(null, { month: '2026-11', operator: 'オーナー' });
+  assert.equal(r.needsConfirm, true);
+  const issue = r.issues.find((i) => i.code === 'openNew');
+  assert.ok(issue, JSON.stringify(r.issues));
+  assert.match(issue.message, /2026年12月 \S+ 2名/);
+  assert.match(issue.message, /キャンセルにすると新規の数・契約率から外れます/);
+});
+
 test('確定の API: オーナー・管理者だけが POST で使える', async () => {
   at('2027-01-05T12:00:00+09:00');
   const get = await call(salononeHandler, { query: { action: 'closePeriod' } });
@@ -333,16 +359,76 @@ test('確定の取り直し: 10分以内に取得した分はそのまま使い�
   await summary.reopenPeriod(null, { month: '2026-11' });
 });
 
-test('出納帳用の現金売上: 受付履歴だけを取り、日ごとの現金を返す', async () => {
+test('出納帳用の現金売上: 売上分析の日別の現金だけを取り、日ごとの現金を返す', async () => {
   at('2026-11-30T20:00:00+09:00');
   const res = await call(salononeHandler, { query: { action: 'cash', storeId: 'store-1', month: '2026-11' } });
   assert.equal(res.code, 200, JSON.stringify(res.body));
   assert.equal(res.body.linked, true);
-  assert.deepEqual(res.body.days, [{ date: '2026-11-02', cashSales: 8000 }, { date: '2026-11-03', cashSales: 3000 }, { date: '2026-11-04', cashSales: 3000 }, { date: '2026-11-06', cashSales: 0 }, { date: '2026-11-07', cashSales: 0 }, { date: '2026-11-08', cashSales: 3000 }, { date: '2026-11-10', cashSales: 0 }]);
-  assert.ok(!calls.some((u) => u.pathname.endsWith('/sales/summary') || u.pathname.includes('retention')), '売上サマリ・継続管理は取らない');
-  assert.ok(calls.filter((u) => u.pathname.endsWith('/marketing/reception-history')).every((u) => u.searchParams.get('shop_id') === '101'));
+  // 20日はクレジットカードの返金だけ（現金ではない）
+  assert.deepEqual(res.body.days, [{ date: '2026-11-02', cashSales: 8000 }, { date: '2026-11-03', cashSales: 3000 }, { date: '2026-11-04', cashSales: 3000 }, { date: '2026-11-06', cashSales: 0 }, { date: '2026-11-07', cashSales: 0 }, { date: '2026-11-08', cashSales: 3000 }, { date: '2026-11-20', cashSales: 0 }]);
+  assert.ok(!calls.some((u) => u.pathname.includes('reception-history') || u.pathname.includes('retention')), '受付履歴・継続管理は取らない');
+  const sales = calls.filter((u) => u.pathname.endsWith('/sales/summary'));
+  assert.deepEqual(sales.map((u) => u.searchParams.get('shop_id')), ['101'], '1店舗・1ヶ月につき 1回');
+  assert.deepEqual(res.body.cashUnknown, []);
   // スタッフは所属店舗だけ。店舗を選ばない取得はできない
   await assert.rejects(summary.dailyCashSales(SATO, { storeId: 'store-2', months: ['2026-11'] }), (e) => e.status === 403);
   await assert.rejects(summary.dailyCashSales(SATO, { storeId: 'all', months: ['2026-11'] }), (e) => e.status === 400);
   assert.equal((await summary.dailyCashSales(SATO, { storeId: 'store-1', months: ['2026-11'] })).days['2026-11-02'], 8000);
+});
+
+/** 売上サマリの応答を差し替える（edit が null を返せば SalonOne 側のエラー） */
+function withSales(base, edit) {
+  return async (input, init) => {
+    const url = new URL(String(input));
+    const res = await base(input, init);
+    if (!url.pathname.endsWith('/sales/summary') || !res.ok) return res;
+    const body = await res.json();
+    const data = edit(body.data, url);
+    if (!data) return new Response(JSON.stringify({ error: { code: 'internal_error', error_id: 's1' } }), { status: 500 });
+    return new Response(JSON.stringify({ data }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+}
+
+test('出納帳用の現金売上: 現金のキャンセル料も入る。当月のこれから先の日の行は出さない', async () => {
+  at('2026-11-10T20:00:00+09:00');
+  globalThis.fetch = withSales(fakeFetch(calls), (d) => {
+    const row = d.by_day.find((x) => x.date === '2026-11-08');
+    row.cancellation_fee_amount = 3300;
+    row.payment_breakdown = [...row.payment_breakdown, { payment_method_id: 9, name: '現金', amount: 3300, is_sales: true }];
+    return d;
+  });
+  const out = await summary.dailyCashSales(null, { storeId: 'store-1', months: ['2026-11'] });
+  assert.equal(out.days['2026-11-08'], 6300);
+  assert.deepEqual(Object.keys(out.days).filter((d) => d > '2026-11-10'), []);
+  assert.equal(out.stale, false);
+});
+
+test('出納帳用の現金売上: 売上分析を取れない月・決済方法の内訳が無い月は、受付履歴の会計から数える', async () => {
+  at('2026-11-30T20:00:00+09:00');
+  const byReceptions = { '2026-11-02': 8000, '2026-11-03': 3000, '2026-11-04': 3000, '2026-11-06': 0, '2026-11-07': 0, '2026-11-08': 3000, '2026-11-10': 0 };
+  // 11月は取れない・10月は内訳が無い
+  globalThis.fetch = withSales(fakeFetch(calls), (d, url) => {
+    if (url.searchParams.get('from').startsWith('2026-11')) return null;
+    return { ...d, by_day: d.by_day.map(({ payment_breakdown, ...x }) => x) };
+  });
+  const out = await summary.dailyCashSales(null, { storeId: 'store-1', months: ['2026-10', '2026-11'] });
+  const of = (m) => Object.fromEntries(Object.entries(out.days).filter(([d]) => d.startsWith(m)));
+  assert.deepEqual(of('2026-11'), byReceptions);
+  assert.deepEqual(of('2026-10'), Object.fromEntries(Object.entries(byReceptions).map(([d, v]) => [d.replace('2026-11', '2026-10'), v])));
+  assert.ok(out.warnings.some((w) => w.code === 'salesSummary'), JSON.stringify(out.warnings));
+  assert.ok(!calls.some((u) => u.pathname.includes('retention')), '継続管理は取らない');
+});
+
+test('出納帳への取り込み: SalonOne から取り直せず前回の金額が返った時は取り込まない', async () => {
+  at('2026-11-30T20:00:00+09:00');
+  const body = { action: 'importSalonOneCash', storeId: 'store-1', dates: ['2026-11-02'], operator: '佐藤' };
+  assert.equal((await summary.dailyCashSales(null, { storeId: 'store-1', months: ['2026-11'] })).days['2026-11-02'], 8000);
+  globalThis.fetch = withSales(fakeFetch(calls), () => null);
+  const again = await summary.dailyCashSales(null, { storeId: 'store-1', months: ['2026-11'], refresh: true });
+  assert.equal(again.stale, true);
+  assert.equal(again.days['2026-11-02'], 8000); // 画面には前回の金額を（時刻つきで）出す
+  const res = await call(dbHandler, { method: 'POST', query: { table: 'cashbook' }, body });
+  assert.match(JSON.stringify(res.body), /最新の現金売上を取得できなかった/);
+  const { data } = await db.from('cashbook').select('*').eq('date', '2026-11-02');
+  assert.equal((data || []).length, 0);
 });

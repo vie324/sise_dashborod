@@ -11,6 +11,7 @@ let seq = 0;
 const visit = (o) => ({
   id: `r${++seq}`, shopId: '101', staffId: '201', customerId: o.c, date: o.date || '2026-11-05', status: o.status || 'completed',
   consumedAmount: o.consumed || 0, salesAmount: o.amount || 0, plans: o.plans || [], billing: !!o.billing,
+  customerClass: o.first ? 'new' : 'existing', isFirstVisit: o.mark === undefined ? null : o.mark,
 });
 
 test('プラン名から月の回数を読む（月2回・月一フル・週1回。わからなければ null）', () => {
@@ -78,9 +79,9 @@ test('受付 1件の金額: 初回 3,000円・サブスクの 2回目 7,500円�
     visit({ c: 'c4', consumed: 8000, amount: 8000 }), // 都度払い
     visit({ c: 'c5', consumed: 0, amount: 8000 }), // 都度払い（SalonOne の消化額が 0円）
     visit({ c: 'c6', consumed: 0, amount: 0 }), // プランの無い 0円の来店（お直しなど）
-    visit({ c: 'c7', consumed: 0, amount: 15000, plans: [SUB()] }), // 0円体験でサブスクに入会
+    visit({ c: 'c7', consumed: 0, amount: 15000, plans: [SUB()], first: true }), // 0円体験でサブスクに入会
     visit({ c: 'c8', consumed: 0 }), // プランはあるが 1回分の金額がわからない
-    visit({ c: 'c2', consumed: 15000, amount: 15000, billing: true }), // サブスク課金（来店ではない）
+    visit({ c: 'c2', consumed: 15000, amount: 15000, billing: true, date: '2026-12-05' }), // 翌月のサブスク課金（来店ではない）
     visit({ c: 'c1', consumed: 7500, status: 'cancelled' }),
   ];
   const { receptions: out, stats, units } = valueReceptions(receptions, {
@@ -127,4 +128,94 @@ test('0円の来店に当てるプラン: 1回分がわかるもの → 離反�
   ]);
   assert.deepEqual(treatmentValue(visit({ c: 'x' }), { plansOf, units }), { value: 7500, source: 'plan', plan: '月2回プラン' });
   assert.deepEqual(treatmentValue(visit({ c: 'y' }), { plansOf, units }), { value: 8000, source: 'plan', plan: 'Premium 月4回' });
+});
+
+// ------------------------------------------------------------
+// 今の SalonOne の形: 契約の期間がわかる・プラン代は来店の行ではなく同じ日の「サブスク課金」の行に入る
+// ------------------------------------------------------------
+const contract = (c, planName, amount, from, to = '') => ({ customerId: c, planName, amount, from, to, churned: !!to, paymentAt: '' });
+const HALF = ['月2回プラン', 15000];
+/** [施術 1回分の金額, 決め方] の一覧 */
+const valued = (receptions, retentionPlans) => valueReceptions(receptions, { retentionPlans }).receptions.map((r) => [r.consumedAmount, r.valueSource]);
+
+test('プランを買った来店: プラン代が同じ日のサブスク課金の行にある時は、来店の会計・消化額からプラン代を外さない', () => {
+  assert.deepEqual(valued([
+    // 初回: 体験 3,300円を払い、プラン代 15,000円は課金の行
+    visit({ c: 'a', amount: 3300, plans: [SUB()], mark: true }),
+    visit({ c: 'a', amount: 15000, billing: true }),
+    // 2回目以降: SalonOne が 1回分を付けた（月1回のプランは 1回分 = プラン代。前は購入額を外して 0円になっていた）
+    visit({ c: 'b', consumed: 8000, plans: [SUB(8000, '月1回プラン')], mark: false }),
+    visit({ c: 'b', amount: 8000, billing: true }),
+    // 2回目以降: 会計も消化額も 0円 → 買ったプランの 1回目
+    visit({ c: 'd', plans: [SUB()], mark: false }),
+    visit({ c: 'd', amount: 15000, billing: true }),
+    // 2回目以降: その日の施術は払っている
+    visit({ c: 'e', amount: 9800, plans: [SUB()], mark: false }),
+    visit({ c: 'e', amount: 15000, billing: true }),
+    // 課金の行が無く、会計がプラン代以上（会計にプラン代が入っている）
+    visit({ c: 'f', amount: 18300, plans: [SUB()], mark: true }),
+  ], []), [
+    [3300, 'paid'], [0, 'billing'], [8000, 'salonone'], [0, 'billing'], [7500, 'plan'], [0, 'billing'], [9800, 'paid'], [0, 'billing'], [3300, 'paid'],
+  ]);
+});
+
+test('0円の来店: 来店日に続いている契約 → 直前に終わった契約 → これから始まる契約の 1回分。初めての来店には当てない', () => {
+  const plans = [
+    contract('a', '月4回プラン', 28000, '2026-08-01', '2026-11-10'), contract('a', '月2回プラン', 15000, '2026-11-11'),
+    contract('b', '月4回プラン', 28000, '2026-07-01', '2026-09-30'), contract('b', '月2回プラン', 15000, '2026-10-01', '2026-10-31'),
+    contract('d', '月2回プラン', 15000, '2026-12-05'),
+    contract('e', '月2回プラン', 15000, '2026-11-01'),
+  ];
+  assert.deepEqual(valued([
+    visit({ c: 'a', date: '2026-11-10' }), // プランを変える前
+    visit({ c: 'a', date: '2026-11-11' }), // 変えた後
+    visit({ c: 'b', date: '2026-11-20' }), // 最後の契約が終わった後（残りの回）
+    visit({ c: 'd', date: '2026-11-29' }), // 契約の登録が後の日になっている
+    visit({ c: 'e', date: '2026-11-01', mark: true }), // 0円体験で入会
+    visit({ c: 'e', date: '2026-11-01', first: true }), // 印の無い応答は区分 new で見る
+    visit({ c: 'z', date: '2026-11-20' }), // プランの記録が無い
+  ], plans), [[7000, 'plan'], [7500, 'plan'], [7500, 'plan'], [7500, 'plan'], [0, 'free'], [0, 'free'], [0, 'free']]);
+});
+
+test('会計のある来店: 契約の期間の外は都度払い。窓口で月額を払った来店は 1回分だけ（残りの回の来店と二重にしない）', () => {
+  const ended = (c) => contract(c, ...HALF, '2026-08-01', '2026-10-09');
+  const plans = [ended('a'), ended('b'), ended('d'), ended('e'), contract('f', ...HALF, '2026-08-01'), contract('g', '月4回プラン', 28000, '2026-08-01'), contract('h', '月1回プラン', 8000, '2026-08-01', '2026-10-09')];
+  assert.deepEqual(valued([
+    // 契約を終えて、毎月 15,000円を窓口で払う方: 払った日も次の 0円の来店も 7,500円
+    visit({ c: 'a', date: '2026-11-06', amount: 15000 }), visit({ c: 'a', date: '2026-11-22' }),
+    visit({ c: 'b', date: '2026-11-06', amount: 17000 }), // 月額 + 物販など 2,000円
+    visit({ c: 'd', date: '2026-11-06', amount: 28000 }), // 月4回プランに変えて窓口で払った（月額とちょうど同じ額のプラン）
+    visit({ c: 'e', date: '2026-11-22', amount: 11000 }), // 都度払いに変えた
+    visit({ c: 'f', date: '2026-11-22', amount: 2000 }), // 契約中: 1回分 + ほかに払った額
+    visit({ c: 'h', date: '2026-11-22', amount: 8000 }), // 月1回のプランの額は払った額 = 1回分
+  ], plans), [[7500, 'plan'], [7500, 'plan'], [9500, 'plan'], [7000, 'plan'], [11000, 'paid'], [9500, 'plan'], [8000, 'paid']]);
+});
+
+test('お客様のプラン: 契約の期間がわかればそれを使い、同じプランの購入の記録は足さない。契約に無いプランは買った日から', () => {
+  const plans = customerPlans([
+    // 新しい一覧が先。同じ契約は先に入れた値を使う
+    contract('a', ...HALF, '2026-08-01', '2026-11-30'), contract('a', ...HALF, '2026-08-01'),
+  ], [
+    visit({ c: 'a', date: '2026-08-01', plans: [SUB()] }),
+    visit({ c: 'a', date: '2026-11-20', plans: [TICKET] }), visit({ c: 'a', date: '2026-10-20', plans: [TICKET] }),
+  ]);
+  assert.deepEqual(plans.get('a').map(({ name, from, to, at, churned }) => ({ name, from, to, at, churned })), [
+    { name: '月2回プラン', from: '2026-08-01', to: '2026-11-30', at: '2026-08-01', churned: true },
+    { name: '回数券 6回', from: '2026-10-20', to: '', at: '2026-11-20', churned: false },
+  ]);
+});
+
+test('1回分の金額: SalonOne の消化額は来店日に続いている契約が 1つの時だけ手がかりにし、契約の金額も購入額として使う', () => {
+  const receptions = [
+    visit({ c: 'a', date: '2026-09-10', consumed: 7000 }), // 月4回プランの頃
+    visit({ c: 'a', date: '2026-11-20', consumed: 7500 }), // 月2回プランに変えた後
+  ];
+  const plansOf = customerPlans([
+    contract('a', '月4回プラン', 28000, '2026-08-01', '2026-11-10'), contract('a', '月2回プラン', 15000, '2026-11-11'), contract('b', '月2回Premium', 18000, '2026-09-01'),
+  ], receptions);
+  const units = planUnits({ receptions, plansOf });
+  const of = (name) => { const { unit, source } = units.get(name); return { unit, source }; };
+  assert.deepEqual(of('月4回プラン'), { unit: 7000, source: 'salonone' });
+  assert.deepEqual(of('月2回プラン'), { unit: 7500, source: 'salonone' });
+  assert.deepEqual(of('月2回Premium'), { unit: 9000, source: 'price' });
 });

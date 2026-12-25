@@ -9,10 +9,16 @@
 //
 // SalonOne の受付履歴の「消化額」（consumed_amount）を基にする。
 //   - サブスクの来店の消化額は、SalonOne の登録の都合で 0円の時と 1回分（7,500円）の時がある。
-//     0円の来店は、そのお客様のプラン（継続管理の顧客一覧・受付履歴での購入）の 1回分の金額を当てる
+//     0円の来店は、そのお客様のプラン（継続管理の契約・受付履歴での購入）の 1回分の金額を当てる。
+//     来店日に続いている契約が先。無ければ直前に終わった契約（残りの回・窓口で月額を払っているお客様）、これから始まる契約
+//   - 初めての来店（体験）にはプランの 1回分を当てない。払った施術代だけ（0円体験は 0円）
+//   - 契約の期間の外で会計のある来店は、払った額だけ（都度払い）
+//   - 窓口で月額を払った来店（会計がプランの月額以上。月2回以上のプラン）は、1回分 + 月額を超えた額。
+//     月額の全額をその来店に付けると、残りの回の来店に付ける 1回分と二重になるため
 //   - 1回分の金額はプランごとに「設定」→「同じプランで SalonOne が消化額を付けた来店（いちばん多い金額）」→
 //     「購入額 ÷ 回数（サブスクはプラン名の『月2回』など、回数券は回数）」の順で決める
-//   - サブスクを買った来店で、SalonOne が購入額まで消化額に入れている（会計金額の全額が消化額）時はその分を外す
+//   - プランを買った来店の会計は、施術の分だけのことが多い（プラン代は同じ日のサブスク課金の行）。
+//     会計がプラン代以上で、同じ日の課金の行が無い時だけ、会計・消化額にプラン代が入っているとみなして外す
 //   - 物販は来店ごとに分けられないため、月の合計から SalonOne の売上分析の物販売上を差し引く（shared/metrics.js）
 // ============================================================
 
@@ -60,31 +66,52 @@ function modeOf(values) {
   return best.v;
 }
 
+/** 初めての来店か（SalonOne の「初回来店」の印。印の無い応答・デモは区分 new） */
+const isFirstVisit = (r) => (r.isFirstVisit != null ? r.isFirstVisit : r.customerClass === 'new');
+
+/** 施術 1回分の金額を付けるのに、お客様のプランが要る受付（会計完了・2回目以降・SalonOne の消化額が 0円・プランの購入が無い） */
+export const needsCustomerPlan = (r) => r.status === 'completed' && !r.billing && !isFirstVisit(r) && !(n(r.consumedAmount) > 0) && !purchases(r).total;
+
+/** 来店日とプランの期間の関係: 0 = 続いている（期間のわからないプランも）/ 1 = もう終わっている / 2 = まだ始まっていない */
+const periodOf = (p, date) => (p.from && date < p.from ? 2 : p.to && p.to < date ? 1 : 0);
+
 /**
- * お客様ごとのプラン（継続管理の顧客一覧 + 受付履歴でのプランの購入）
- * @param {Array<{ customerId, planName, churned, paymentAt }>} retentionPlans 継続管理の顧客一覧（normalizeRetentionPlans）
+ * お客様ごとのプラン（継続管理の契約 + 受付履歴でのプランの購入）
+ * @param {Array<{ customerId, planName, churned, paymentAt, amount?, from?, to? }>} retentionPlans 継続管理の契約（normalizeRetentionPlans）
  * @param {Array} receptions 正規化済みの受付（plans: [{ name, kind, amount, totalSessions }]）
- * @returns {Map<string, Array<{ key, name, churned, at }>>} customerId → プラン（プリペイドは除く）
+ * @returns {Map<string, Array<{ key, name, churned, at, from, to, amount }>>} customerId → プラン（プリペイドは除く）
+ *   from / to: 契約の期間（終わっていなければ to は空。期間がわからなければどちらも空）/ at: 並べ替え用の日付（契約の開始・支払い・購入）
  */
 export function customerPlans(retentionPlans, receptions) {
   const out = new Map();
-  const add = (customerId, name, churned, at) => {
-    const key = planKey(name);
-    if (!customerId || !key || PREPAID.test(key)) return;
-    const list = out.get(customerId) || [];
-    const hit = list.find((p) => p.key === key);
-    if (hit) {
-      hit.churned = hit.churned && churned;
-      if (at && (!hit.at || at > hit.at)) hit.at = at;
-    } else {
-      list.push({ key, name: String(name), churned, at: at || '' });
-    }
-    out.set(customerId, list);
+  const listOf = (customerId) => {
+    if (!out.has(customerId)) out.set(customerId, []);
+    return out.get(customerId);
   };
-  for (const p of retentionPlans || []) add(String(p.customerId || ''), p.planName, !!p.churned, p.paymentAt || '');
+  for (const p of retentionPlans || []) {
+    const key = planKey(p.planName);
+    const customerId = String(p.customerId || '');
+    if (!customerId || !key || PREPAID.test(key)) continue;
+    const list = listOf(customerId);
+    const plan = { key, name: String(p.planName), churned: !!p.churned, at: p.from || p.paymentAt || '', from: p.from || '', to: p.to || '', amount: n(p.amount) };
+    const hit = list.find((x) => x.key === key && x.from === plan.from);
+    if (!hit) list.push(plan);
+    else if (!plan.from) Object.assign(hit, { churned: hit.churned && plan.churned, at: plan.at > hit.at ? plan.at : hit.at });
+  }
+  const contracted = new Set([...out].flatMap(([id, list]) => list.filter((p) => p.from).map((p) => `${id}|${p.key}`)));
   for (const r of receptions || []) {
     if (!r || r.status !== 'completed' || !r.customerId) continue;
-    for (const p of r.plans || []) if (isPlanKind(p.kind)) add(String(r.customerId), p.name, false, r.date || '');
+    for (const p of r.plans || []) {
+      const key = planKey(p.name);
+      const customerId = String(r.customerId);
+      // 継続管理に同じプランの契約があれば、期間のわかるそちらを使う（購入の記録だけでは、いつ終わったかがわからない）
+      if (!isPlanKind(p.kind) || !key || PREPAID.test(key) || contracted.has(`${customerId}|${key}`)) continue;
+      const list = listOf(customerId);
+      const date = r.date || '';
+      const hit = list.find((x) => x.key === key);
+      if (!hit) list.push({ key, name: String(p.name), churned: false, at: date, from: date, to: '', amount: n(p.amount) });
+      else Object.assign(hit, { churned: false, at: date > hit.at ? date : hit.at, from: hit.from && date < hit.from ? date : hit.from });
+    }
   }
   return out;
 }
@@ -107,7 +134,10 @@ export function planUnits({ receptions, plansOf, overrides = {} }) {
     if (!p) { p = { key, name: String(name), values: [], prices: [], sessions: null }; plans.set(key, p); }
     return p;
   };
-  for (const list of plansOf.values()) for (const p of list) get(p.name);
+  for (const list of plansOf.values()) for (const p of list) {
+    const plan = get(p.name);
+    if (n(p.amount) > 0) plan.prices.push(n(p.amount));
+  }
   for (const r of receptions || []) {
     if (!r || r.status !== 'completed') continue;
     for (const p of r.plans || []) {
@@ -117,10 +147,10 @@ export function planUnits({ receptions, plansOf, overrides = {} }) {
       const sessions = p.kind === 'ticket' ? n(p.totalSessions) || null : monthlySessionsOf(p.name);
       if (sessions) plan.sessions = sessions;
     }
-    // SalonOne が 1回分の消化額を付けた来店（プランの購入も支払いも無く、プランが 1つだけのお客様）
+    // SalonOne が 1回分の消化額を付けた来店（プランの購入も支払いも無く、その日に続いているプランが 1つだけのお客様）
     const consumed = n(r.consumedAmount);
     if (consumed <= 0 || r.billing || purchases(r).total > 0 || n(r.salesAmount) > 0) continue;
-    const own = plansOf.get(String(r.customerId || '')) || [];
+    const own = (plansOf.get(String(r.customerId || '')) || []).filter((p) => periodOf(p, r.date) === 0);
     if (own.length === 1) get(own[0].name).values.push(consumed);
   }
   const keyedOverrides = new Map(Object.entries(overrides || {}).map(([k, v]) => [planKey(k), n(v)]));
@@ -141,39 +171,72 @@ export function planUnits({ receptions, plansOf, overrides = {} }) {
   return out;
 }
 
-/** 0円の来店に当てるプラン（1回分の金額がわかるもの → 離反していないもの → 最近支払った・買ったものの順） */
-function pickPlan(list, units) {
-  if (!list || !list.length) return null;
-  const ranked = list.map((p) => ({ ...p, unit: (units.get(p.key) || {}).unit || null }))
-    .sort((a, b) => (b.unit ? 1 : 0) - (a.unit ? 1 : 0) || (a.churned ? 1 : 0) - (b.churned ? 1 : 0) || String(b.at).localeCompare(String(a.at)));
-  return ranked[0];
+/**
+ * 来店に当てるプラン: 来店日に続いているもの → 直前に終わったもの → これから始まるもの。
+ * 同じなら 1回分の金額がわかるもの → 離反していないもの → 最近のもの（これから始まるものは早いもの）の順
+ * @returns {{ key, name, unit:number|null, period:0|1|2, amount:number }|null}
+ */
+function pickPlan(list, units, date) {
+  const ranked = (list || []).map((p) => ({ ...p, period: periodOf(p, date), unit: (units.get(p.key) || {}).unit || null }))
+    .sort((a, b) => a.period - b.period || (b.unit ? 1 : 0) - (a.unit ? 1 : 0) || (a.churned ? 1 : 0) - (b.churned ? 1 : 0)
+      || (a.period === 2 ? -1 : 1) * String(b.at).localeCompare(String(a.at)));
+  return ranked[0] || null;
+}
+
+/**
+ * 窓口で月額を払った会計か（月2回以上のプランだけ。月1回のプランは払った額 = 1回分なので分けなくてよい）。
+ * プランの月額とちょうど同じ額（プランを変えて払った時は、ほかのプランの月額）か、そのお客様のプランの月額を超える額
+ * @returns {{ plan:Object, rest:number }|null} 払った月額のプランと、月額を超えた額
+ */
+function monthlyFeeIn(paid, plan, units) {
+  const multi = (u) => !!u && !!u.unit && u.sessions > 1;
+  const own = units.get(plan.key);
+  const fee = multi(own) ? n(plan.amount) || n(own.price) : 0;
+  const exact = fee === paid ? own : [...units.values()].find((u) => multi(u) && u.price === paid);
+  if (exact) return { plan: exact, rest: 0 };
+  return fee > 0 && paid > fee ? { plan: own, rest: paid - fee } : null;
 }
 
 /**
  * 受付 1件の施術 1回分の金額
  * @param {Object} r 正規化済みの受付（consumedAmount = SalonOne の消化額, salesAmount = 会計金額）
- * @param {{ plansOf:Map, units:Map }} ctx
+ * @param {{ plansOf:Map, units:Map, billedDays?:Set<string> }} ctx
+ *   billedDays: サブスク課金の行がある `${customerId}|${date}`（プラン代は課金の行のほうに入っている）
  * @returns {{ value:number, source:string, plan?:string }}
  *   source: salonone（SalonOne の消化額）/ salonone-adjusted（サブスクの購入額を外した）/ plan（プランの 1回分を当てた）/
  *           unknown（プランはあるが 1回分の金額がわからない）/ paid（支払った額）/ free（0円）/ billing（来店ではない課金）/ none（会計完了でない）
  */
-export function treatmentValue(r, { plansOf, units }) {
+export function treatmentValue(r, { plansOf, units, billedDays = new Set() }) {
   if (!r || r.status !== 'completed') return { value: 0, source: 'none' };
   if (r.billing) return { value: 0, source: 'billing' };
   const bought = purchases(r);
   const paid = n(r.salesAmount);
-  const paidOther = Math.max(0, paid - bought.total);
   const consumed = n(r.consumedAmount);
+  const customerId = String(r.customerId || '');
+  // 会計にプラン代が入っているか（今の SalonOne では、プラン代は同じ日のサブスク課金の行に入る）
+  const includesPlan = bought.total > 0 && paid >= bought.total && !billedDays.has(`${customerId}|${r.date}`);
   if (consumed > 0) {
-    if (bought.subscription > 0 && consumed >= paid) return { value: Math.max(0, consumed - bought.subscription), source: 'salonone-adjusted' };
+    if (includesPlan && bought.subscription > 0 && consumed >= paid) return { value: Math.max(0, consumed - bought.subscription), source: 'salonone-adjusted' };
     return { value: consumed, source: 'salonone' };
   }
-  if (bought.total === 0) {
-    const plan = pickPlan(plansOf.get(String(r.customerId || '')), units);
-    if (plan && plan.unit) return { value: plan.unit + paidOther, source: 'plan', plan: plan.name };
-    if (plan) return { value: paidOther, source: 'unknown', plan: plan.name };
+  const own = includesPlan ? paid - bought.total : paid;
+  const asPaid = { value: own, source: own > 0 ? 'paid' : 'free' };
+  if (isFirstVisit(r)) return asPaid;
+  const withPlan = (plan, rest) => (plan.unit
+    ? { value: plan.unit + rest, source: 'plan', plan: plan.name }
+    : { value: rest, source: 'unknown', plan: plan.name });
+  if (bought.total > 0) {
+    // 2回目以降の来店でプランを買い、ほかに払っていなければ、買ったプランの 1回目
+    if (own > 0) return asPaid;
+    const plans = r.plans.filter((p) => isPlanKind(p.kind)).map((p) => ({ key: planKey(p.name), name: p.name, at: r.date }));
+    return withPlan(pickPlan(plans, units, r.date), 0);
   }
-  return { value: paidOther, source: paidOther > 0 ? 'paid' : 'free' };
+  const plan = pickPlan(plansOf.get(customerId), units, r.date);
+  if (!plan) return asPaid;
+  const fee = paid > 0 ? monthlyFeeIn(paid, plan, units) : null;
+  if (fee) return withPlan(fee.plan, fee.rest);
+  // 契約の期間の外で払った会計は都度払い
+  return paid > 0 && plan.period !== 0 ? asPaid : withPlan(plan, paid);
 }
 
 /**
@@ -185,10 +248,11 @@ export function treatmentValue(r, { plansOf, units }) {
 export function valueReceptions(receptions, { retentionPlans = [], overrides = {} } = {}) {
   const plansOf = customerPlans(retentionPlans, receptions);
   const units = planUnits({ receptions, plansOf, overrides });
+  const billedDays = new Set((receptions || []).filter((r) => r && r.billing && r.status === 'completed').map((r) => `${r.customerId}|${r.date}`));
   const stats = { plan: 0, planValue: 0, unknown: 0, unknownPlans: {}, adjusted: 0, billing: 0 };
   const out = (receptions || []).map((r) => {
     if (!r || r.status !== 'completed') return r;
-    const v = treatmentValue(r, { plansOf, units });
+    const v = treatmentValue(r, { plansOf, units, billedDays });
     if (v.source === 'plan') { stats.plan += 1; stats.planValue += v.value; }
     else if (v.source === 'unknown') { stats.unknown += 1; stats.unknownPlans[v.plan] = (stats.unknownPlans[v.plan] || 0) + 1; }
     else if (v.source === 'salonone-adjusted') stats.adjusted += 1;

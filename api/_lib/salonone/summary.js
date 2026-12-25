@@ -10,7 +10,7 @@
 //   スタッフ                    … 所属店舗の合計 + 自分の行だけ
 // ============================================================
 
-import { computeMonth, combineShops, combineRetention, cashByDay, cashUnknownByDay, upcomingNewReservations } from '../../../shared/metrics.js';
+import { computeMonth, combineShops, combineRetention, cashByDay, cashUnknownByDay, upcomingNewReservations, openFirstVisits } from '../../../shared/metrics.js';
 import { upcomingBreakdown } from '../../../shared/newBreakdown.js';
 import {
   computeStaffIncentive, computeRetentionIncentive, paymentPeriodOf, sumPeriod, summarizeIncentive, rulesForStore,
@@ -18,8 +18,8 @@ import {
 import { INCENTIVE_RULES } from '../../../shared/incentive-rules.js';
 import { addMonths, monthProgress, monthsBetween, monthOf, monthRange, listMonths, todayJst, formatMonthJa } from '../../../shared/dates.js';
 import {
-  loadAppContext, loadMaster, buildMapping, loadDataset, saveConsumptionSnapshot, staffAliasOf,
-  CONSUMPTION_KEY, PLAN_UNITS_KEY, SHOP_MERGE_KEY, STAFF_MERGE_KEY, STORE_SALES_RULES_KEY,
+  loadAppContext, loadMaster, buildMapping, loadDataset, saveConsumptionSnapshot, staffAliasOf, splitStaffOf,
+  CONSUMPTION_KEY, CONSUMPTION_VERSION, PLAN_UNITS_KEY, SHOP_MERGE_KEY, STAFF_MERGE_KEY, STORE_SALES_RULES_KEY,
 } from './provider.js';
 import { loadCloseDoc, saveCloseDoc, closeView } from './closes.js';
 import { loadCrossEntries, crossExclusions, crossCreditsByMonth } from './cross.js';
@@ -53,6 +53,9 @@ export function dataWarnings(master, data) {
     return true;
   });
 }
+
+// 続けて行う取得で、この時間以内に SalonOne へ取りに行ったものはそのまま使う（1分 60回の利用上限を無駄に使わない）
+const SHARE_FETCH_MS = 60 * 1000;
 
 export class AccessError extends Error {
   constructor(message, status = 403) { super(message); this.status = status; }
@@ -236,6 +239,22 @@ function relevantStaffIds(master, mapping, scope, shopSet, myS1) {
   return out;
 }
 
+/**
+ * 会計が済んでいないまま日が過ぎた新規の予約（SalonOne は新規に数えている）を、月・店舗ごとにまとめる
+ * @returns {Array<{ month:string, storeId:string, storeName:string, dates:string[] }>} 0件の店舗は出さない
+ */
+function openNewVisits(data, months, storeIds, mapping, appCtx) {
+  return months.flatMap((m) => {
+    const open = openFirstVisits(data.receptions, { month: m, before: data.asOf });
+    return storeIds.map((sid) => ({
+      month: m,
+      storeId: sid,
+      storeName: (appCtx.stores.find((s) => s.id === sid) || {}).name || sid,
+      dates: open.filter((r) => mapping.shopToStore.get(r.shopId) === sid).map((r) => r.date),
+    })).filter((x) => x.dates.length);
+  });
+}
+
 /** 施術 1回分の金額がわからなかった来店（月・条件で絞る）→ 件数とプラン名（多い順） */
 function unknownPlanVisits(receptions, months, where = () => true) {
   const byPlan = new Map();
@@ -307,9 +326,12 @@ export async function buildSummary(staffCtx, { month, storeId, refresh, refreshO
   const prevMonth = addMonths(month, -1);
   const months = [...new Set([prevMonth, month, ...period.months])].sort();
   const last = months[months.length - 1];
-  // 新規の判定に前の月（最初の予約をキャンセルして後日来店）、契約に後の 2ヶ月（生涯基準）の受付履歴も見る。
-  // 支給期間の最初の月の前の月も取り、支給期間のどちらの月を開いても期間の金額が同じになるようにする
-  const receptionMonths = [addMonths(period.months[0], -1), ...listMonths(addMonths(last, 1), addMonths(last, 2))];
+  // 契約に後の 2ヶ月（生涯基準）の受付履歴も見る。新規は SalonOne の「初回来店」の印で数えるので前の月は要らない。
+  // 印の無いデモだけ、支給期間の最初の月の前の月も見る（最初の予約をキャンセルして後日来店したお客様の判定）
+  const receptionMonths = [
+    ...(master.mode === 'demo' ? [addMonths(period.months[0], -1)] : []),
+    ...listMonths(addMonths(last, 1), addMonths(last, 2)),
+  ];
   // 系列店での契約は、2,000円をその月に付け、契約した店舗の新規契約（生涯基準なので後の月の契約も）から除く
   const crossMonths = listMonths([...months, ...receptionMonths].sort()[0], addMonths(last, 2));
   const [data, close, cross] = await Promise.all([
@@ -521,6 +543,12 @@ export async function buildSummary(staffCtx, { month, storeId, refresh, refreshO
     if (unmappedShops.length) {
       warnings.push({ code: 'unmappedShop', message: `ダッシュボードの店舗と対応付いていない SalonOne の店舗に実績があります（${unmappedShops.map((sh) => sh.name || sh.id).join('・')}）。その店舗だけで施術したスタッフはインセンティブの一覧・確定に入りません（設定 > SalonOne連携）。` });
     }
+    // 同じ人が別ブランドの店舗のスタッフとしても登録されていて、実績が 2人分に分かれている
+    const treated = (id) => [cur, ...period.months.map((pm) => computed[pm])].some((c) => !!c && !!c.staff[id] && n(c.staff[id].treatmentCount) > 0);
+    const split = splitStaffOf(master, mapping).filter((g) => [g.target, ...g.aliases].filter(treated).length > 1);
+    if (split.length) {
+      warnings.push({ code: 'splitStaff', message: `SalonOne に同じ名前のスタッフが分かれて登録されています（${split.map((g) => g.name).join('・')}）。実績もインセンティブの判定も分かれているので、同じ人なら「スタッフの合算」で 1人にまとめてください（設定 > SalonOne連携）。` });
+    }
   }
   // オーナー・マネージャーは施術しないこともあるので、未連携の注意は出さない
   if (scope.staffId && !myS1 && (scope.role === 'staff' || scope.role === 'manager')) warnings.push({ code: 'unmappedMe', message: 'あなたのアカウントが SalonOne のスタッフと未連携です。管理者に連携を依頼してください。' });
@@ -564,6 +592,8 @@ export async function buildSummary(staffCtx, { month, storeId, refresh, refreshO
     me,
     sources: scope.role === 'staff' ? [] : curSel.sources,
     upcomingNew,
+    // 会計が済んでいないまま日が過ぎた新規の予約（表示中の月と支給期間の月。店長以上）
+    openNew: ownOnly ? [] : openNewVisits(data, [...new Set([month, ...period.months])].sort(), selectedStoreIds, mapping, appCtx),
     close: closeInfo,
     // 支給期間の系列店での契約の件数と、契約した店舗の SalonOne の契約と結びついていない件数（店長以上）
     cross: ownOnly ? null : {
@@ -574,12 +604,21 @@ export async function buildSummary(staffCtx, { month, storeId, refresh, refreshO
   };
 }
 
+/** 売上サマリの日別の現金売上（決済方法の内訳から）。無ければ null */
+function cashDaysOf(data, shopId, month) {
+  const sum = (data.salesSummaries[month] || {})[shopId];
+  return sum && sum.daily && sum.daily.every((d) => d.cashSales != null) ? sum.daily : null;
+}
+
 /**
- * 1店舗の日別の現金売上（出納帳への取り込み・突合用）。受付履歴だけを取る（売上サマリ・継続管理は取らない）。
+ * 1店舗の日別の現金売上（出納帳への取り込み・突合用）。SalonOne の売上分析の日別の決済方法の内訳のうち、現金の額
+ * （現金で受け取ったキャンセル料も入る。1店舗・1ヶ月につき 1回の呼び出し）。
+ * 売上分析を取れない月・内訳が無い月は、受付履歴の会計完了の予約のうち現金で受け取った額を数える。
  * 権限の確認は buildSummary と同じ（見られない店舗は AccessError）。
  * @returns {{ mode:string, storeId:string, asOf:string, linked:boolean, days:Object<string,number>,
- *   unknown:Object<string,{count:number,amount:number}>, fetchedAt:number, warnings:Array }}
- *   unknown: 現金の分がわからない会計（複数の決済方法で内訳が無い。days には入れていない）
+ *   unknown:Object<string,{count:number,amount:number}>, fetchedAt:number, stale:boolean, warnings:Array }}
+ *   unknown: 現金の分がわからない会計（複数の決済方法で内訳が無い。days には入れていない）。受付履歴から数えた時だけ
+ *   stale: SalonOne から取り直せず、前回取得した金額のまま
  */
 export async function dailyCashSales(staffCtx, { storeId, months, refresh = false }) {
   const id = storeId && storeId !== 'all' ? String(storeId) : '';
@@ -588,20 +627,35 @@ export async function dailyCashSales(staffCtx, { storeId, months, refresh = fals
   if (!scope.storeIds.includes(id)) throw new AccessError('この店舗を表示する権限がありません');
   // 店舗の合算をしている店舗は、SalonOne の店舗すべての現金を合わせる（同じレジで締めるため）
   const shopIds = mapping.shopsOf(id);
-  const out = { mode: master.mode, storeId: id, asOf: todayJst(), linked: shopIds.length > 0, days: {}, unknown: {}, fetchedAt: Date.now(), warnings: [] };
+  const out = { mode: master.mode, storeId: id, asOf: todayJst(), linked: shopIds.length > 0, days: {}, unknown: {}, fetchedAt: Date.now(), stale: false, warnings: [] };
   if (!shopIds.length) return out;
-  const data = await loadDataset(appCtx, master, { months, shopIds, summaries: false, retention: false, refresh });
+  const data = await loadDataset(appCtx, master, { months, shopIds, receptions: false, treatments: false, retention: false, refresh });
+  // 売上分析から現金がわからない月だけ、受付履歴も見る（売上分析を取れなかった月の分は、直前に取ったものを使う）
+  const missing = months.filter((m) => shopIds.some((shopId) => !cashDaysOf(data, shopId, m)));
+  const fallback = !missing.length || data.mode === 'demo' ? data
+    : await loadDataset(appCtx, master, { months: missing, shopIds, summaries: false, retention: false, refresh: refresh ? SHARE_FETCH_MS : false });
+  const add = (day, v) => { out.days[day] = (out.days[day] || 0) + v; };
   for (const m of months) {
     for (const shopId of shopIds) {
-      for (const [day, v] of Object.entries(cashByDay(data.receptions, shopId, m))) out.days[day] = (out.days[day] || 0) + v;
-      for (const [day, v] of Object.entries(cashUnknownByDay(data.receptions, shopId, m))) {
+      const days = cashDaysOf(data, shopId, m);
+      if (days) {
+        // これから先の日の行（予約だけの日）は出さない
+        for (const d of days) if (d.date <= data.asOf || d.cashSales) add(d.date, d.cashSales);
+        continue;
+      }
+      for (const [day, v] of Object.entries(cashByDay(fallback.receptions, shopId, m))) add(day, v);
+      for (const [day, v] of Object.entries(cashUnknownByDay(fallback.receptions, shopId, m))) {
         const d = out.unknown[day] || (out.unknown[day] = { count: 0, amount: 0 });
         d.count += v.count;
         d.amount += v.amount;
       }
     }
   }
-  return { ...out, asOf: data.asOf, fetchedAt: data.fetchedAt, warnings: dataWarnings(master, data) };
+  const stale = fallback === data ? data.stale : [...data.stale, ...fallback.stale];
+  return {
+    ...out, asOf: data.asOf, fetchedAt: Math.min(data.fetchedAt, fallback.fetchedAt), stale: stale.length > 0,
+    warnings: dataWarnings(master, { stale, warnings: data.warnings }),
+  };
 }
 
 // ------------------------------------------------------------
@@ -609,7 +663,7 @@ export async function dailyCashSales(staffCtx, { storeId, months, refresh = fals
 // ------------------------------------------------------------
 // 確定の時は、この時間より前に取得したデータを SalonOne から取り直す（直前に開いた画面の分は取り直さない）
 const CLOSE_FRESH_MS = 10 * 60 * 1000;
-const CLOSE_ISSUE_CODES = new Set(['stale', 'salesSummary', 'retention', 'otherShops', 'db', 'cross', 'unmappedStore', 'unmappedShop', 'duplicateShop', 'consumption', 'planUnit']);
+const CLOSE_ISSUE_CODES = new Set(['stale', 'salesSummary', 'retention', 'otherShops', 'db', 'cross', 'unmappedStore', 'unmappedShop', 'duplicateShop', 'splitStaff', 'consumption', 'planUnit']);
 
 /** 確定の前に確認してほしいこと（取得できなかったデータ・記録の無い継続指標・未連携のスタッフ など） */
 function closeIssues(s) {
@@ -639,6 +693,11 @@ function closeIssues(s) {
   }
   if (idle.size) {
     out.push({ code: 'retentionIdle', message: `施術の無い月にも継続率インセンティブが入っています: ${byMonth(idle)}。所属店舗のスタッフとして支給してよいか確認してください` });
+  }
+  const openNew = (s.openNew || []).filter((x) => s.period.months.includes(x.month));
+  if (openNew.length) {
+    const list = openNew.map((x) => `${formatMonthJa(x.month)} ${x.storeName} ${x.dates.length}名`).join('・');
+    out.push({ code: 'openNew', message: `会計が済んでいない予約のまま、新規に数えているお客様がいます（${list}）。来店していないお客様は、SalonOne でキャンセルにすると新規の数・契約率から外れます` });
   }
   if (s.cross && s.cross.unlinked > 0) {
     out.push({ code: 'crossUnlinked', message: `系列店での契約のうち ${s.cross.unlinked}件は、契約した店舗の SalonOne の契約と結びついていません（その店舗の新規契約の数を減らしていません）` });
@@ -712,7 +771,9 @@ export async function reopenPeriod(staffCtx, { month, operator = '' } = {}) {
   return { success: true, reopened: true };
 }
 
-export async function buildTrend(staffCtx, { months: count = 6, endMonth, storeId, refresh }) {
+export async function buildTrend(staffCtx, { months: count = 6, endMonth, storeId, refresh: wanted }) {
+  // 「更新」では同じ画面のサマリも取り直しているので、いま取ったものはそのまま使う
+  const refresh = wanted ? SHARE_FETCH_MS : false;
   const { appCtx, master, mapping, scope } = await prepare(staffCtx, { refresh });
   const selectedStoreIds = resolveSelection(scope, storeId);
   const selectedShopIds = [...new Set(selectedStoreIds.flatMap((id) => mapping.shopsOf(id)))];
@@ -725,9 +786,11 @@ export async function buildTrend(staffCtx, { months: count = 6, endMonth, storeI
   // 店舗の推移は表示中の店舗だけ
   const otherShopIds = ownOnly && myS1 ? allShopIdsOf(master, selectedShopIds).filter((id) => !selectedShopIds.includes(id)) : [];
   // 推移は SalonOne の売上分析（売上サマリ）だけで出す（受付履歴は取らない＝呼び出し回数を抑える）。
+  // 2ヶ月以上前の月は売上サマリの記録（incentive.sales.YYYY-MM）を使う。記録の無い月だけ SalonOne から取って記録する。
   // 施術消化売上は受付履歴から計算するので、月ごとの記録（incentive.consumption）を使う。記録の無い月は
   // SalonOne の売上分析の消化売上（定義が違う）で埋め、consumedBasis: 'salonone' を付ける
-  const data = await loadDataset(appCtx, master, { months, receptions: false, shopIds: selectedShopIds, otherShopIds, refresh });
+  // 当月の会員数・退会率は今日の記録（同じ画面のサマリが先に取って残したもの）があればそれを使う
+  const data = await loadDataset(appCtx, master, { months, receptions: false, shopIds: selectedShopIds, otherShopIds, refresh, recorded: true });
   const channelMap = appCtx.config['salonone.channelMap'] || {};
   const shopSet = new Set(selectedShopIds);
   const snaps = master.mode === 'live' ? (appCtx.config[CONSUMPTION_KEY] || {}) : {};
@@ -794,7 +857,10 @@ export async function buildTrend(staffCtx, { months: count = 6, endMonth, storeI
 
 /**
  * 施術消化売上の月ごとの記録を SalonOne から計算し直して残す（Vercel Cron から毎日。推移のグラフ用）。
- * 当月（月の初めの 5日は前月も）と、記録の無い過去の月を 1つ（直近 12ヶ月の新しい月から）。全店舗の分を取る
+ * 当月と、もう 1つの月。月の初めの 5日は前月、それ以外の日は直近 12ヶ月の過去の月から、記録の無い月・前の版の計算の月を
+ * 新しい順に、無ければいちばん前に計算した月を選ぶ（SalonOne で後から直された分も、2週間ほどで一回りして入る）。
+ * 1晩に 2ヶ月分までにするのは、継続指標の記録（snapshotRetention）と合わせて 1分の利用上限に収めるため。
+ * 全店舗の分を取る。2ヶ月以上前の月は、売上サマリの記録（推移のほかの数字）も同じ取得で新しくなる（loadDataset）
  * @returns {Promise<{ mode:string, months:string[], failed:Array<{ month:string, error:string }> }>}
  */
 export async function snapshotConsumption({ asOf = todayJst() } = {}) {
@@ -802,23 +868,25 @@ export async function snapshotConsumption({ asOf = todayJst() } = {}) {
   if (master.mode !== 'live') return { mode: master.mode, months: [], failed: [] };
   if (appCtx.dbError) throw new Error(`Supabase に接続できません: ${appCtx.dbError}`);
   const current = monthOf(asOf);
-  const months = [current];
-  if (Number(asOf.slice(8, 10)) <= 5) months.push(addMonths(current, -1));
   const snaps = appCtx.config[CONSUMPTION_KEY] || {};
-  const missing = listMonths(addMonths(current, -12), addMonths(current, -1)).reverse().find((m) => !snaps[m] && !months.includes(m));
-  if (missing) months.push(missing);
+  const past = listMonths(addMonths(current, -12), addMonths(current, -1)).reverse();
+  const calculatedAt = (m) => String(snaps[m].at || '');
+  const other = Number(asOf.slice(8, 10)) <= 5 ? past[0]
+    : past.find((m) => !snaps[m] || snaps[m].v !== CONSUMPTION_VERSION) || past.sort((a, b) => calculatedAt(a).localeCompare(calculatedAt(b)))[0];
+  const months = [current, other];
   const shopIds = master.shops.map((s) => String(s.id));
   const done = [];
   const failed = [];
   for (const m of months) {
     try {
-      const data = await loadDataset(appCtx, master, { months: [m], retention: false, shopIds, refresh: m === current });
+      // サブスクのお客様の一覧は、直前の継続指標の記録（snapshotRetention）で取ったものを使う
+      const data = await loadDataset(appCtx, master, { months: [m], retention: false, shopIds, refresh: m === current ? SHARE_FETCH_MS : false });
       const bad = data.warnings.find((w) => w.code === 'salesSummary' || w.code === 'consumption');
       if (bad || data.stale.length) { failed.push({ month: m, error: bad ? bad.message : 'SalonOne から最新のデータを取得できませんでした' }); continue; }
       const c = computeMonth({ receptions: data.receptions, contracts: data.contracts, month: m, asOf: data.asOf, salesSummaries: data.salesSummaries[m], retentionFromContracts: false });
       const shops = Object.fromEntries(shopIds.filter((id) => data.salesSummaries[m][id]).map((id) => [id, n(c.shops[id] && c.shops[id].consumedSales)]));
       const staff = Object.fromEntries(Object.entries(c.staff).map(([id, sm]) => [id, n(sm.consumedSales)]));
-      await saveConsumptionSnapshot(m, { shops, staff: withAliasZeros(staff, mapping.staffAlias) }, snaps);
+      await saveConsumptionSnapshot(m, { shops, staff: withAliasZeros(staff, mapping.staffAlias) }, snaps, { complete: true });
       done.push(m);
     } catch (e) {
       failed.push({ month: m, error: e && e.message ? e.message : String(e) });
@@ -898,6 +966,8 @@ export async function buildMaster(staffCtx, { refresh } = {}) {
       staffToS1: Object.fromEntries(mapping.staffToS1),
       // スタッフの合算（合算したスタッフ → 合算先。使えない組み合わせは入らない）
       staffMerge: Object.fromEntries(mapping.staffAlias),
+      // 同じ店舗に同じ名前のスタッフが分かれて登録されているもの（合算の候補）
+      splitStaff: splitStaffOf(master, mapping),
     },
   };
 }

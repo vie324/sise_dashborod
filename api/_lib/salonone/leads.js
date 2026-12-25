@@ -1,9 +1,10 @@
 // ============================================================
 // 新規台帳（SalonOne の新規のお客様 + 契約の結果の記録）
 // ------------------------------------------------------------
-// 店舗・月ごとに、その月に初めて来店した（会計完了の）お客様を SalonOne の受付履歴から並べ、
+// 店舗・月ごとに、その月に初めて来店したお客様を SalonOne の受付履歴から並べ、
 // スタッフが「契約できた（プラン）／できなかった（理由）」とメニューを記録する。
-//   - 新規の判定は shared/metrics.js の findFirstVisits（新規数と同じ。店舗 × お客様の初回の来店）
+//   - 新規の判定は shared/metrics.js の findFirstVisits（新規数と同じ。店舗 × お客様の初回の来店）。
+//     SalonOne は会計が済んでいない予約も時刻を過ぎると新規に数えるので、会計が済んでいるか（settled）も返す
 //   - 媒体は来店経由（無ければ最初の予約の媒体）。ホットペッパーなどの経路にもまとめる
 //   - メニューは SalonOne が受付履歴に付けて返す時だけ（無い時は、記録でダッシュボードのメニュー一覧から選ぶ）
 //   - SalonOne でのプランの購入（その来店・あとの来店）も参考に出す
@@ -81,10 +82,10 @@ async function newCustomersOf(ctx, { month, storeIds, refresh }) {
   const shopToStore = new Map(storeIds.flatMap((sid) => mapping.shopsOf(sid).map((shopId) => [shopId, sid])));
   const shopIds = [...shopToStore.keys()];
   if (!shopIds.length) return { data: null, firsts: [], shopToStore };
-  // 前の月（最初の予約をキャンセルして当月に来店）・次の月（2回目以降の来店での契約）の受付履歴も見る
-  const data = await loadDataset(appCtx, master, {
-    months: [month], receptionMonths: [addMonths(month, -1), addMonths(month, 1)], shopIds, summaries: false, retention: false, refresh,
-  });
+  // 後の 2ヶ月（2回目以降の来店での契約。売上分析の契約の数と同じ範囲）と、前の月（プランの選択肢。月の初めはその月の契約が
+  // まだ無いため。初回来店の印の無い応答では、最初の予約をキャンセルして当月に来店したお客様の判定にも使う）の受付履歴も見る
+  const receptionMonths = [addMonths(month, -1), addMonths(month, 1), addMonths(month, 2)];
+  const data = await loadDataset(appCtx, master, { months: [month], receptionMonths, shopIds, summaries: false, retention: false, refresh });
   const firsts = [...findFirstVisits(data.receptions, month).entries()]
     .filter(([, v]) => shopToStore.has(v.r.shopId))
     .map(([key, v]) => ({ key, r: v.r, sourceName: v.sourceName || '', storeId: shopToStore.get(v.r.shopId) }));
@@ -126,6 +127,8 @@ export async function buildLeads(staffCtx, { month, storeId, refresh = false } =
       shopName: merged ? shopName(r.shopId) || null : null,
       date: r.date,
       time: r.time || '',
+      // 会計が済んでいるか（SalonOne で「予約」「来店中」のままなら false。来店していなければキャンセルにすると新規から外れる）
+      settled: r.status === 'completed',
       customerName: r.customerName || null,
       customerNumber: r.customerNumber || '',
       staffName: r.staffName || '',
@@ -142,7 +145,7 @@ export async function buildLeads(staffCtx, { month, storeId, refresh = false } =
     };
   }).sort(byNewest);
 
-  // プランの選択肢: この店舗で SalonOne に記録された契約（サブスク・回数券。前月〜翌月）のプラン（多い順）+ 記録にあるプラン
+  // プランの選択肢: この店舗で SalonOne に記録された契約（サブスク・回数券。前月〜翌々月）のプラン（多い順）+ 記録にあるプラン
   const planCount = new Map();
   const shopSet = new Set(storeIds.flatMap((sid) => mapping.shopsOf(sid)));
   for (const c of contracts) {
@@ -157,6 +160,8 @@ export async function buildLeads(staffCtx, { month, storeId, refresh = false } =
     contracted: rows.filter((x) => x.record && x.record.outcome === 'contracted').length,
     lost: rows.filter((x) => x.record && x.record.outcome === 'lost').length,
     salonOneContracted: rows.filter((x) => x.salonOne.plans.length > 0 || x.salonOne.joined).length,
+    // 会計が済んでいないまま日が過ぎた初回の来店（当日はこれから会計するので数えない）
+    open: data ? rows.filter((x) => !x.settled && x.date < data.asOf).length : 0,
   };
   counts.recorded = counts.contracted + counts.lost;
   counts.unrecorded = counts.total - counts.recorded;

@@ -18,6 +18,7 @@
 
 import {
   extractList, retentionCounts, normalizeStatus, normalizeCustomerClass, cashPortion, isChurnedStatus, isBillingClass, isBillingMenu, menuNamesOf,
+  normalizeRetentionCustomer,
 } from './normalize.js';
 
 export const DEFAULT_BASE_URL = 'https://salonone.net/api/analytics/v1';
@@ -121,7 +122,8 @@ const ERROR_MESSAGES = {
 const STATUS_CODES = { 401: 'unauthorized', 403: 'forbidden', 404: 'not_found', 405: 'method_not_allowed', 429: 'rate_limited' };
 
 export class SalonOneError extends Error {
-  constructor(message, { status, endpoint, code, errorId, fields, body } = {}) {
+  /** retryAfter: 利用上限（code 'rate_limited'）の時に、あと何秒待てば取り直せるか */
+  constructor(message, { status, endpoint, code, errorId, fields, body, retryAfter } = {}) {
     super(message);
     this.name = 'SalonOneError';
     this.status = status;
@@ -130,6 +132,7 @@ export class SalonOneError extends Error {
     this.errorId = errorId;
     this.fields = fields;
     this.body = body;
+    this.retryAfter = retryAfter;
   }
 }
 
@@ -137,14 +140,16 @@ export class SalonOneError extends Error {
 // 呼び出し回数の調整（1分 60回の制限に当たらないように）
 // ------------------------------------------------------------
 // 同時に投げるのは 4本まで。直近 1分の呼び出しが上限（既定 55回）に達したら、空くまで待つ。
+// SalonOne から 429（上限）が返った時は、Retry-After の時間が過ぎるまで次の呼び出しを送らない。
 // 20秒以上待つことになる場合は待たずに「上限」として返す（関数の実行時間切れを避ける）。
-// サーバーレスのインスタンスごとの目安で、別インスタンスとは共有しない。
+// サーバーレスのインスタンスごとの目安で、別インスタンスとは共有しない（合わせて上限を超えた時は 429 が返る）。
 const MAX_CONCURRENCY = 4;
 const perMinute = () => Math.max(1, Math.floor(Number(process.env.SALONONE_RATE_LIMIT_PER_MINUTE)) || 55);
 const MAX_WAIT_MS = 20000;
 let active = 0;
 const waiting = [];
 const recent = [];
+let blockedUntil = 0; // SalonOne が 429 で知らせた、次に呼び出せる時刻
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function acquire(path) {
@@ -154,11 +159,11 @@ async function acquire(path) {
   for (;;) {
     const now = Date.now();
     while (recent.length && now - recent[0] > 60000) recent.shift();
-    if (recent.length < perMinute()) { recent.push(now); return; }
-    const wait = 60000 - (now - recent[0]) + 50;
+    const wait = Math.max(blockedUntil - now, recent.length < perMinute() ? 0 : 60000 - (now - recent[0]) + 50);
+    if (wait <= 0) { recent.push(now); return; }
     if (now - started + wait > MAX_WAIT_MS) {
       release();
-      throw new SalonOneError(`SalonOne API エラー (${path}): ${ERROR_MESSAGES.rate_limited}`, { status: 429, endpoint: path, code: 'rate_limited' });
+      throw new SalonOneError(`SalonOne API エラー (${path}): ${ERROR_MESSAGES.rate_limited}`, { status: 429, endpoint: path, code: 'rate_limited', retryAfter: Math.ceil(wait / 1000) });
     }
     await sleep(Math.min(5000, wait));
   }
@@ -199,13 +204,13 @@ async function request(cfg, path, params = {}, { retried = false } = {}) {
   try { json = text ? JSON.parse(text) : null; } catch (_) { /* 非 JSON */ }
 
   if (!resp.ok) {
+    const after = Number(resp.headers.get('retry-after')) || 0;
     const err = json && typeof json.error === 'object' && json.error ? json.error : {};
     const code = err.code || STATUS_CODES[resp.status] || (resp.status >= 500 ? 'internal_error' : '');
-    // 上限に当たった時は 1回だけ待って取り直す
-    if (resp.status === 429 && !retried) {
-      const after = Number(resp.headers.get('retry-after'));
-      await sleep(Math.min(10000, Number.isFinite(after) && after > 0 ? after * 1000 : 3000));
-      return request(cfg, path, params, { retried: true });
+    // 上限に当たった時は 1回だけ待って取り直す（待つ・長すぎる時は「上限」として返すのは acquire）
+    if (resp.status === 429) {
+      blockedUntil = Math.max(blockedUntil, Date.now() + (after > 0 ? after * 1000 : 3000));
+      if (!retried) return request(cfg, path, params, { retried: true });
     }
     const fields = Array.isArray(err.fields) ? err.fields : null;
     const upstream = json && typeof json.message === 'string' ? json.message : (json && typeof json.error === 'string' ? json.error : '');
@@ -217,6 +222,7 @@ async function request(cfg, path, params = {}, { retried = false } = {}) {
     ].filter(Boolean).join(' / ');
     throw new SalonOneError(`SalonOne API エラー (${path}): ${base}${detail ? `（${detail}）` : ''}`, {
       status: resp.status, endpoint: path, code, errorId: err.error_id, fields, body: text.slice(0, 500),
+      retryAfter: resp.status === 429 ? Math.ceil(after) || 60 : undefined,
     });
   }
   if (json === null) {
@@ -294,7 +300,10 @@ export function fetchRetentionSummary(cfg, { from, to, shopId }) {
   return fetchObject(cfg, cfg.endpoints.retentionSummary, { from, to, shop_id: shopId, plan_kind: 'subscription' });
 }
 
-/** 継続管理の顧客一覧（サブスクのみ。支払日が期間内の顧客） */
+/**
+ * 継続管理の顧客一覧（サブスクのみ）。返るのは、期間の初日より前から契約が続いていたお客様（期間中に離反した人も入る）と
+ * 期間中にプランを切り替えたお客様。店舗を指定しなければ全店舗の分
+ */
 export function fetchRetentionCustomers(cfg, { from, to, shopId }) {
   return fetchList(cfg, cfg.endpoints.retentionCustomers, { from, to, shop_id: shopId, plan_kind: 'subscription' });
 }
@@ -348,8 +357,10 @@ const distinctValues = (list, fn) => [...new Set(list.flatMap((r) => [].concat(f
  */
 export function receptionValues(list) {
   const distinct = (fn) => distinctValues(list, fn);
+  // 初回来店の印（SalonOne の新規数の数え方）。項目が無いキー・版では、区分と会計完了から新規を判断する
+  const marks = list.map((r) => (r && typeof r === 'object' ? r.is_first_visit : undefined)).filter((v) => v !== undefined && v !== null);
   const STATUS_LABEL = { completed: '会計完了（集計する）', reserved: '予約', checked_in: '来店中', cancelled: 'キャンセル', no_show: '無断キャンセル' };
-  const CLASS_LABEL = { new: '新規（初回の判定に使う）', repeat: '継続', existing: '既存' };
+  const CLASS_LABEL = { new: marks.length ? '新規（その店舗で最初の予約。新規の数は初回来店の印で数える）' : '新規（初回の判定に使う）', repeat: '継続', existing: '既存' };
   return {
     status: distinct((r) => r.status).map((v) => ({ value: v, as: STATUS_LABEL[normalizeStatus(v)] || '不明（集計しない）' })),
     cancelType: distinct((r) => r.cancel_type).map((v) => ({ value: v, as: v === 'no_show' ? '無断キャンセル' : 'キャンセル' })),
@@ -357,6 +368,9 @@ export function receptionValues(list) {
       value: v,
       as: isBillingClass(v) ? '来店ではない課金（本日のお客様に出さない・施術消化売上に入れない）' : CLASS_LABEL[normalizeCustomerClass({ classification: v })],
     })),
+    firstVisit: !list.length ? [] : marks.length
+      ? [{ value: `is_first_visit（${marks.filter((v) => v === true || v === 1).length}件）`, as: '新規に数える（SalonOne の売上分析の新規数と同じ）' }]
+      : [{ value: '印なし', as: '区分「新規」の予約が会計完了した時に新規に数える' }],
     // メニュー（決済だけのメニューしか無い受付は、来店ではない課金として扱う）
     menu: distinct((r) => menuNamesOf(r)).map((v) => ({
       value: v, as: isBillingMenu(v) ? '決済だけのメニュー（これだけの受付は来店ではない）' : '施術のメニュー',
@@ -380,7 +394,8 @@ export function receptionValues(list) {
 function retentionCustomerValues(list, payPerVisitPattern) {
   return {
     customerStatus: distinctValues(list, (r) => r.status ?? r.state).map((v) => ({ value: v, as: isChurnedStatus(v) ? '離反' : '離反以外' })),
-    planName: distinctValues(list, (r) => r.plan_name ?? r.planName).map((v) => ({
+    // プラン名は契約の内訳（contracts）から（切り替えたお客様は行の plan_name が空になる）
+    planName: distinctValues(list, (r) => normalizeRetentionCustomer(r).contracts.map((k) => k.planName)).map((v) => ({
       value: v,
       as: payPerVisitPattern && payPerVisitPattern.test(v) ? '都度払い（このプランだけのお客様は会員数・平均継続期間から除く）' : '会員数に入れる',
     })),
@@ -389,7 +404,7 @@ function retentionCustomerValues(list, payPerVisitPattern) {
 
 /**
  * 各エンドポイントを 1回ずつ呼び、HTTP ステータス・件数・項目名を返す（値は返さない）。
- * 受付履歴・継続管理は店舗の指定が必須なので、店舗一覧の先頭の店舗で試す。
+ * 受付履歴は店舗の指定が必須なので、店舗一覧の先頭の店舗で試す（継続管理の顧客一覧は、集計と同じく全店舗をまとめて）。
  */
 export async function probe(cfg, { from, to, payPerVisitPattern = null }) {
   const results = [];
@@ -452,9 +467,9 @@ export async function probe(cfg, { from, to, payPerVisitPattern = null }) {
     return { count: 1, topLevelKeys: keysOf(json), sampleKeys: keysOf(data), nested: nestedKeys([data]), shopId, counts: retentionCounts(data) };
   });
   await step('retentionCustomers', async (path) => {
-    const json = await request(cfg, path, { from, to, shop_id: shopId, plan_kind: 'subscription' });
+    const json = await request(cfg, path, { from, to, plan_kind: 'subscription' });
     const list = extractList(json);
-    return { ...listResult(list, json), shopId, values: retentionCustomerValues(list, payPerVisitPattern) };
+    return { ...listResult(list, json), values: retentionCustomerValues(list, payPerVisitPattern) };
   });
   return results;
 }

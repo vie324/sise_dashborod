@@ -75,7 +75,7 @@ function RetentionCounts({ counts }) {
 
 /** 受付履歴・継続管理に出てきた値と、ダッシュボードでの扱い（集計の前提が実際のデータと合っているかの確認用） */
 const VALUE_LABELS = [
-  ['status', '状態'], ['cancelType', 'キャンセル区分'], ['classification', '区分'], ['menu', 'メニュー'], ['planKind', 'プラン種別'], ['paymentMethod', '決済方法'],
+  ['status', '状態'], ['cancelType', 'キャンセル区分'], ['classification', '区分'], ['firstVisit', '初回来店の印'], ['menu', 'メニュー'], ['planKind', 'プラン種別'], ['paymentMethod', '決済方法'],
   ['customerStatus', '顧客の状態'], ['planName', 'プラン名'],
 ];
 function ReceptionValues({ values }) {
@@ -143,7 +143,7 @@ function ConnectionCard({ status, master, failed = false }) {
         <div className="space-y-4">
           {live && !failed ? (
             <p className="text-[13px] text-ink-2">
-              <span className="font-semibold text-ink">{status.baseUrl}</span> の分析APIから、受付履歴・継続管理・店舗・スタッフを読み取っています（読み取り専用）。
+              <span className="font-semibold text-ink">{status.baseUrl}</span> の分析APIから、売上分析・受付履歴・継続管理・店舗・スタッフを読み取っています（読み取り専用）。
             </p>
           ) : null}
           {live ? <KeyHint hint={(probe && probe.key) || status.key} failed={failed || !!(probe && probe.results && probe.results.some((r) => r.ok === false))} /> : null}
@@ -300,8 +300,9 @@ function ShopMergeCard({ stores, shops, shopMap, value, onChange, onSave, saving
  * スタッフの合算: 同じ人が別ブランドの店舗で別のスタッフ名で施術している時（例: titi 大和店の「サロン」）、
  * その実績を本人の実績として数える（dash_config 'salonone.staffMerge' { 合算先: [合算するスタッフ] }）。
  * スタッフ別の数字・インセンティブ・推移に入り、合算したスタッフは一覧に出ない
+ * @param {Array<{ target:string, aliases:string[] }>} candidates 同じ店舗に同じ名前で分かれて登録されているスタッフ
  */
-function StaffMergeCard({ staff, shops, value, onChange, onSave, saving, disabled }) {
+function StaffMergeCard({ staff, shops, value, candidates = [], onChange, onSave, saving, disabled }) {
   const [from, setFrom] = useState('');
   const [to, setTo] = useState('');
   const label = (id) => {
@@ -322,6 +323,7 @@ function StaffMergeCard({ staff, shops, value, onChange, onSave, saving, disable
     setFrom('');
     setTo('');
   };
+  const suggested = candidates.flatMap((c) => c.aliases.filter((id) => !aliases.has(id) && !targets.has(id) && !aliases.has(c.target)).map((id) => [id, c.target]));
   const remove = (alias, target) => {
     const rest = [].concat(value[target] || []).map(String).filter((x) => x !== alias);
     const next = { ...value };
@@ -332,6 +334,12 @@ function StaffMergeCard({ staff, shops, value, onChange, onSave, saving, disable
   return (
     <Card title="スタッフの合算" icon="users-round"
       subtitle="同じ人が別ブランドの店舗で別のスタッフ名で施術している時（例: titi 大和店の「サロン」）、その実績を本人の実績として数えます。スタッフ別の数字・インセンティブ・推移に入り、合算したスタッフは一覧に出ません">
+      {suggested.map(([alias, target]) => (
+        <Banner key={alias} tone="warn" className="mb-3" title="同じ名前のスタッフが分かれて登録されています"
+          action={<Button size="sm" variant="secondary" icon="plus" disabled={disabled} onClick={() => onChange({ ...value, [target]: [...[].concat(value[target] || []).map(String), alias] })}>合算に追加</Button>}>
+          {label(alias)} と {label(target)}。同じ人なら合算してください（今は実績もインセンティブの判定も分かれています）
+        </Banner>
+      ))}
       {pairs.length ? (
         <ul className="divide-y divide-line">
           {pairs.map(([alias, target]) => (
@@ -562,6 +570,7 @@ export default function SalonOneSettings() {
           />
           <StaffMergeCard
             staff={master.staff} shops={master.shops} value={staffMerge} onChange={setStaffMerge}
+            candidates={(master.resolved && master.resolved.splitStaff) || []}
             onSave={() => save('salonone.staffMerge', Object.fromEntries(Object.entries(staffMerge).filter(([, ids]) => ids && ids.length)), 'スタッフの合算')}
             saving={saving === 'salonone.staffMerge'} disabled={demo}
           />

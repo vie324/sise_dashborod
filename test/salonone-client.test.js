@@ -6,6 +6,7 @@ import {
   salonOneConfig, fetchShops, fetchStaff, fetchReceptions, fetchRetentionCustomers, fetchObject, probe, SalonOneError,
   cleanApiKey, apiKeyHint, receptionValues,
 } from '../api/_lib/salonone/client.js';
+import { todayJst, monthOf, addMonths, monthRange } from '../shared/dates.js';
 
 const BASE = 'http://fake.salonone.test/api/analytics/v1';
 let calls;
@@ -59,13 +60,34 @@ test('受付履歴は店舗ごと・ページを辿って取得する', async ()
   assert.equal(pages[0].searchParams.get('shop_id'), '101');
 });
 
+test('継続管理の顧客一覧: 店舗を指定しなければ、1回で全店舗の分が返る。期間の初日に契約が続いていた人だけ', async () => {
+  const today = todayJst();
+  const list = await fetchRetentionCustomers(salonOneConfig(), { from: today, to: today });
+  assert.deepEqual([...new Set(list.map((c) => c.shop_id))], [101, 102]);
+  const [call] = calls;
+  assert.equal(calls.length, 1);
+  assert.equal(call.searchParams.has('shop_id'), false);
+  assert.equal(call.searchParams.get('plan_kind'), 'subscription');
+  assert.equal(call.searchParams.get('limit'), '1000');
+  // 疑似 SalonOne のサブスクは 3ヶ月前の 10日に始めた → それより前の期間は、期間が今日まで続いていても 0人
+  const before = `${addMonths(monthOf(today), -3)}-01`;
+  assert.equal((await fetchRetentionCustomers(salonOneConfig(), { from: before, to: today })).filter((c) => c.contracts.some((k) => k.started_at < before)).length, 0);
+});
+
 test('limit を受け付けない一覧は外して取り直す', async () => {
-  const rows = await fetchRetentionCustomers(salonOneConfig(), { from: '2025-10-16', to: '2026-10-16', shopId: '101' });
-  assert.equal(rows.length, 5);
-  const tries = calls.filter((u) => u.pathname.endsWith('/retention-customers'));
-  assert.equal(tries.length, 2);
-  assert.equal(tries[1].searchParams.has('limit'), false);
-  assert.equal(tries[1].searchParams.get('plan_kind'), 'subscription');
+  globalThis.fetch = async (input) => {
+    const url = new URL(String(input));
+    calls.push(url);
+    if (url.searchParams.has('limit')) return new Response(JSON.stringify({ error: { code: 'invalid_request', fields: ['limit'] } }), { status: 400 });
+    return new Response(JSON.stringify({ data: [{ customer_id: 1 }], meta: { has_more: false } }), { status: 200 });
+  };
+  // ほかのテストに残らないよう、このテストだけのパスにする
+  process.env.SALONONE_API_ENDPOINTS = '{"retentionCustomers":"/marketing/no-limit"}';
+  const ask = () => fetchRetentionCustomers(salonOneConfig(), { from: '2026-10-01', to: '2026-10-16' });
+  assert.equal((await ask()).length, 1);
+  assert.deepEqual(calls.map((u) => u.searchParams.has('limit')), [true, false]);
+  assert.equal((await ask()).length, 1); // 2回目からは最初から付けない
+  assert.deepEqual(calls.map((u) => u.searchParams.has('limit')), [true, false, false]);
 });
 
 test('エラーは仕様のコードから日本語の説明にする', async () => {
@@ -165,13 +187,40 @@ test('429 は 1回だけ待って取り直す', async () => {
   assert.equal(n, 2);
 });
 
+test('429 の待ち時間が長い時は、待たずに「上限」として返し、続きの呼び出しも送らない', async () => {
+  // ほかのテストに待ち時間を残さないよう、このテストだけのモジュールで確かめる
+  const { fetchShops: shops } = await import('../api/_lib/salonone/client.js?case=retry-after');
+  const realNow = Date.now;
+  const base = realNow();
+  Date.now = () => base;
+  try {
+    let n = 0;
+    globalThis.fetch = async () => {
+      n += 1;
+      return new Response(JSON.stringify({ error: { code: 'rate_limited', error_id: 'e2' } }), { status: 429, headers: { 'Retry-After': '42' } });
+    };
+    const limited = (e) => { assert.equal(e.code, 'rate_limited'); assert.equal(e.retryAfter, 42); return true; };
+    await assert.rejects(shops(salonOneConfig()), limited);
+    assert.equal(n, 1);
+    await Promise.all(Array.from({ length: 10 }, () => assert.rejects(shops(salonOneConfig()), limited)));
+    assert.equal(n, 1);
+    // 待ち時間が過ぎたら、また呼び出せる
+    Date.now = () => base + 42 * 1000;
+    globalThis.fetch = fakeFetch(calls);
+    assert.equal((await shops(salonOneConfig())).length, 3);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
 test('接続テスト: 各エンドポイントの件数と項目名（値は返さない）', async () => {
-  const results = await probe(salonOneConfig(), { from: '2026-09-01', to: '2026-09-30', payPerVisitPattern: /月2回/ });
+  const results = await probe(salonOneConfig(), { from: monthRange(addMonths(monthOf(todayJst()), -1)).from, to: todayJst(), payPerVisitPattern: /月2回/ });
   assert.deepEqual(results.map((r) => r.name), ['meta', 'shops', 'staff', 'visitSources', 'salesSummary', 'receptions', 'retentionSummary', 'retentionCustomers']);
   const sales = results.find((r) => r.name === 'salesSummary');
   assert.ok(sales.sampleKeys.includes('consumed_sales'));
   assert.ok(sales.nested.by_staff.includes('purchase_count'));
-  assert.ok(sales.nested.by_day.includes('new_visit_count'));
+  assert.ok(sales.nested.by_day.includes('new_count'));
+  assert.ok(sales.nested.by_day.includes('payment_breakdown'), '現金売上に使う決済方法の内訳があるか');
   assert.ok(results.every((r) => r.ok), JSON.stringify(results.filter((r) => !r.ok)));
   const rec = results.find((r) => r.name === 'receptions');
   assert.equal(rec.shopId, 101);
@@ -186,7 +235,8 @@ test('接続テスト: 各エンドポイントの件数と項目名（値は返
   const as = (list, value) => (list.find((v) => v.value === value) || {}).as;
   assert.equal(as(rec.values.status, 'completed'), '会計完了（集計する）');
   assert.equal(as(rec.values.status, 'cancelled'), 'キャンセル');
-  assert.equal(as(rec.values.classification, 'new'), '新規（初回の判定に使う）');
+  assert.equal(as(rec.values.classification, 'new'), '新規（その店舗で最初の予約。新規の数は初回来店の印で数える）');
+  assert.match(rec.values.firstVisit[0].as, /新規に数える/);
   assert.equal(as(rec.values.planKind, 'subscription'), 'サブスク（契約）');
   assert.equal(as(rec.values.paymentMethod, '現金'), '現金');
   assert.equal(as(rec.values.paymentMethod, '現金 / クレジットカード'), '分割決済（内訳の現金の分だけ）');
@@ -196,7 +246,10 @@ test('接続テスト: 各エンドポイントの件数と項目名（値は返
   // 継続管理の顧客一覧: 状態・プラン名と、会員数での扱い（都度払いのキーワードに当たるか）
   const cust = results.find((r) => r.name === 'retentionCustomers');
   assert.deepEqual(cust.values.customerStatus, [{ value: 'normal', as: '離反以外' }]);
-  assert.deepEqual(cust.values.planName, [{ value: '月2回プラン', as: '都度払い（このプランだけのお客様は会員数・平均継続期間から除く）' }]);
+  // プラン名は契約の内訳から（切り替えたお客様は行のプラン名が空になる）
+  assert.equal(as(cust.values.planName, '月2回プラン'), '都度払い（このプランだけのお客様は会員数・平均継続期間から除く）');
+  assert.equal(as(cust.values.planName, '月1回プラン'), '会員数に入れる');
+  assert.equal(calls.filter((u) => u.pathname.endsWith('/marketing/retention-customers')).every((u) => !u.searchParams.has('shop_id')), true);
   assert.equal(results[0].info.brand_name, "si'se");
   assert.ok(!JSON.stringify(results).includes('53000')); // 金額などの値は含めない
 
@@ -213,6 +266,7 @@ test('1分の上限に達したら、長く待たずに「上限」として返�
     await assert.rejects(fetchShops(salonOneConfig()), (e) => {
       assert.equal(e.code, 'rate_limited');
       assert.match(e.message, /1分ほど待って/);
+      assert.ok(e.retryAfter > 20 && e.retryAfter <= 61, `あと何秒で取り直せるか: ${e.retryAfter}`);
       return true;
     });
   } finally {
@@ -231,4 +285,8 @@ test('接続テスト: サブスク課金・決済の区分と、決済だけの
   assert.equal(as(values.classification, 'subscription_billing'), '来店ではない課金（本日のお客様に出さない・施術消化売上に入れない）');
   assert.equal(as(values.menu, '骨格矯正 60分'), '施術のメニュー');
   assert.equal(as(values.menu, 'サブスク決済'), '決済だけのメニュー（これだけの受付は来店ではない）');
+  // 初回来店の印（is_first_visit）が無い応答では、区分から新規を判断する
+  assert.deepEqual(values.firstVisit.map((v) => v.value), ['印なし']);
+  assert.equal(as(receptionValues([{ classification: 'new' }]).classification, 'new'), '新規（初回の判定に使う）');
+  assert.equal(receptionValues([{ is_first_visit: true }, { is_first_visit: false }]).firstVisit[0].value, 'is_first_visit（1件）');
 });

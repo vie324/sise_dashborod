@@ -47,10 +47,10 @@ test('締まった月: 施術消化売上は施術 1回分の合計 − 物販�
   // 中央店 37,000 − 物販 2,000 + 駅前店 14,000（SalonOne の売上分析の消化売上 48,000 は失効益などを含む別の定義）
   assert.equal(s.store.consumedSales, 49000);
   assert.equal(s.store.salonOneConsumedSales, 48000);
-  assert.equal(s.store.newCount, 2);
-  assert.equal(s.store.repeatCount, 6);
+  assert.equal(s.store.newCount, 3);
+  assert.equal(s.store.repeatCount, 5);
   assert.equal(s.store.purchaseCount, 1);
-  assert.equal(s.store.cashSales, 24000); // 現金は受付履歴から
+  assert.equal(s.store.cashSales, 24000); // 現金は売上分析の日別の決済方法の内訳から
 
   const central = s.stores.find((x) => x.storeId === 'store-1');
   assert.equal(central.basis, 'salonone');
@@ -59,10 +59,10 @@ test('締まった月: 施術消化売上は施術 1回分の合計 − 物販�
   assert.equal(central.productSales, 2000);
   assert.equal(central.depositSales, 98000);
   assert.equal(central.treatmentCount, 6);
-  assert.equal(central.newCount, 2);
-  assert.equal(central.repeatCount, 4);
+  assert.equal(central.newCount, 3);
+  assert.equal(central.repeatCount, 3);
   assert.equal(central.purchaseCount, 1);
-  // 経路別（インセンティブ用）は受付履歴から
+  // 経路別（インセンティブ用）は受付履歴から。合計は売上分析の新規数と同じになる
   assert.equal(central.newVisitTotal, 3);
   assert.equal(central.newContractTotal, 2); // HPB のサブスク + 紹介の入会
   assert.deepEqual(central.contract3ch, { visits: 1, contracts: 1, ratePct: 100 });
@@ -70,6 +70,7 @@ test('締まった月: 施術消化売上は施術 1回分の合計 − 物販�
   const day20 = s.store.daily.find((d) => d.date === `${PREV}-20`);
   assert.equal(day20.consumedSales, 0); // 失効益は施術ではない（入金の返金はそのまま）
   assert.equal(day20.depositSales, -5000);
+  assert.equal(day20.cashSales, 0); // クレジットカードの返金は現金ではない
 
   const byName = Object.fromEntries(s.staff.map((r) => [r.name, r]));
   assert.deepEqual(Object.keys(byName).sort(), ['佐藤 美咲', '田中 大輔', '鈴木 健太']); // 退職者は出さない
@@ -80,8 +81,8 @@ test('締まった月: 施術消化売上は施術 1回分の合計 − 物販�
   // 新規 2名の初回来店 6,000 も物販を同じ割合で差し引いてから除く（20,000 − 5,455）
   assert.equal(sato.metrics.existingConsumedSales, 14545);
   assert.equal(sato.metrics.treatmentCount, 4);
-  assert.equal(sato.metrics.newCount, 1);
-  assert.equal(sato.metrics.repeatCount, 3);
+  assert.equal(sato.metrics.newCount, 2);
+  assert.equal(sato.metrics.repeatCount, 2); // 売上分析のスタッフ別にリピート数は無い → 受付履歴の 施術数 − 会計済みの初回
   assert.equal(sato.metrics.purchaseCount, 1);
   assert.equal(sato.metrics.newVisitTotal, 2);
   assert.equal(sato.metrics.referralSubscriptions, 0); // 紹介は入会のみでサブスクではない
@@ -100,10 +101,10 @@ test('推移: 施術消化売上は月ごとの記録（無い月は SalonOne �
   const prev = before.months.find((m) => m.month === PREV);
   assert.equal(prev.consumedSales, 48000); // 記録が無い月は SalonOne の消化売上（定義が違うので印を付ける）
   assert.equal(prev.consumedBasis, 'salonone');
-  assert.equal(prev.newCount, 2);
-  assert.equal(prev.repeatCount, 6);
+  assert.equal(prev.newCount, 3);
+  assert.equal(prev.repeatCount, 5);
   assert.equal(prev.purchaseCount, 1);
-  assert.equal(prev.contractRatePct, 50);
+  assert.equal(Math.round(prev.contractRatePct * 10) / 10, 33.3);
   assert.equal(before.staff.find((r) => r.name === '佐藤 美咲').values[PREV], 25000);
   assert.ok(!calls.some((u) => u.pathname.endsWith('/marketing/reception-history')));
 
@@ -194,10 +195,10 @@ function withHelperAtStation(base) {
     if (url.pathname.endsWith('/sales/summary')) {
       const d = body.data;
       d.consumed_sales += 10000;
-      d.digest_sales += 10000;
-      d.treatment_count += 1;
+      for (const k of ['digest_sales', 'received_sales']) d[k] += 10000;
+      d.visit_count += 1;
       d.repeat_visit_count += 1;
-      d.by_staff.push({ staff_id: 201, staff_name: '佐藤 美咲', consumed_sales: 10000, digest_sales: 10000, new_visit_count: 0, repeat_visit_count: 1, customer_count: 1, treatment_count: 1, purchase_count: 0 });
+      d.by_staff.push({ staff_id: 201, staff_name: '佐藤 美咲', consumed_sales: 10000, digest_sales: 10000, received_sales: 10000, product_sales: 0, new_count: 0, customer_count: 1, treatment_count: 1, purchase_count: 0 });
     }
     if (url.pathname.endsWith('/marketing/reception-history') && !url.searchParams.get('cursor')) {
       const month = url.searchParams.get('from').slice(0, 7);
@@ -255,7 +256,9 @@ function withUnknownPlan(base) {
   return async (input, init) => {
     const url = new URL(String(input));
     const res = await base(input, init);
-    if (url.searchParams.get('shop_id') !== '101' || !res.ok) return res;
+    // 継続管理の顧客一覧は、店舗を指定せずに全店舗の分をまとめて取る
+    const customers = url.pathname.endsWith('/marketing/retention-customers');
+    if ((!customers && url.searchParams.get('shop_id') !== '101') || !res.ok) return res;
     const body = await res.json();
     if (url.pathname.endsWith('/marketing/reception-history') && !url.searchParams.get('cursor')) {
       const month = url.searchParams.get('from').slice(0, 7);
@@ -265,7 +268,7 @@ function withUnknownPlan(base) {
         amount: 0, consumed_amount: 0, payment_method_name: null, payment_splits: [],
       });
     }
-    if (url.pathname.endsWith('/marketing/retention-customers')) {
+    if (customers) {
       body.data.push({ customer_id: 9007, shop_id: 101, status: 'normal', plan_name: '新プラン 月3回', subscription_months: null, payment_at: '2026-10-01' });
     }
     return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
@@ -481,6 +484,45 @@ test('スタッフの合算の対応付け: 自分自身・合算先になって
   assert.equal(m.staffOf('201'), '201');
 });
 
+/** 駅前店の田中（203）を、中央店の佐藤（201）と同じ名前（全角の空白）にする: 同じ人が 2つの店舗のスタッフとして登録されている */
+function withSameName(base) {
+  return async (input, init) => {
+    const res = await base(input, init);
+    if (!new URL(String(input)).pathname.endsWith('/staffs') || !res.ok) return res;
+    const body = await res.json();
+    for (const s of body.data) if (s.id === 203) s.name = '佐藤　美咲';
+    return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+}
+
+test('同じ名前のスタッフが分かれて登録されている時: 合算した店舗の中なら管理者に知らせ、設定画面に候補を出す。合算すると消える', async () => {
+  const noteOf = (s) => (s.warnings.find((w) => w.code === 'splitStaff') || {}).message || '';
+  globalThis.fetch = withSameName(fakeFetch(calls));
+  try {
+    provider.clearSalonOneCache();
+    // 別々の店舗（対応付けも別）の同じ名前は、別の人かもしれないので知らせない
+    assert.equal(noteOf(await summary.buildSummary(null, { month: PREV, storeId: 'all' })), '');
+    await db.from('dash_config').upsert([
+      { key: 'salonone.shopMap', value: { 'store-1': '101' } },
+      { key: provider.SHOP_MERGE_KEY, value: { 'store-1': ['102'] } },
+    ], { onConflict: 'key' });
+    assert.match(noteOf(await summary.buildSummary(null, { month: PREV, storeId: 'store-1' })), /佐藤 美咲/);
+    assert.equal(noteOf(await summary.buildSummary(SATO, { month: PREV, storeId: 'store-1' })), ''); // 直せるのは管理者・オーナーだけ
+    // 合算先の候補は、店舗の対応付けの店舗（中央店）のスタッフ
+    assert.deepEqual((await summary.buildMaster(null, {})).resolved.splitStaff, [{ name: '佐藤 美咲', target: '201', aliases: ['203'] }]);
+
+    await db.from('dash_config').upsert({ key: provider.STAFF_MERGE_KEY, value: { 201: ['203'] } }, { onConflict: 'key' });
+    assert.equal(noteOf(await summary.buildSummary(null, { month: PREV, storeId: 'store-1' })), '');
+    assert.deepEqual((await summary.buildMaster(null, {})).resolved.splitStaff, []);
+  } finally {
+    globalThis.fetch = fakeFetch(calls);
+    await db.from('dash_config').upsert({ key: 'salonone.shopMap', value: { 'store-1': '101', 'store-2': '102' } }, { onConflict: 'key' });
+    await db.from('dash_config').delete().eq('key', provider.SHOP_MERGE_KEY);
+    await db.from('dash_config').delete().eq('key', provider.STAFF_MERGE_KEY);
+    provider.clearSalonOneCache();
+  }
+});
+
 test('スタッフの合算: 合算したスタッフの実績（売上・施術・インセンティブ）は合算先のスタッフに入り、一覧に出ない', async () => {
   await db.from('dash_config').upsert([
     { key: 'salonone.shopMap', value: { 'store-1': '101' } },
@@ -584,6 +626,64 @@ test('未契約の理由: タブとメモで記録し、理由ごとの人数と
   } finally {
     await db.from('dash_config').delete().eq('key', leads.leadsKeyOf(PREV, 'store-1'));
   }
+});
+
+/**
+ * 中央店に、会計が済んでいないまま日が過ぎた新規の予約（14日・ホットペッパー・佐藤）と、来店ではないサブスク課金の行
+ * （2日に来店したお客様の、同じ日の自動課金 12,000円）を足す。SalonOne の売上分析では、どちらも来店数に入らず、予約は新規数に入る
+ */
+function withOpenFirstVisit(base) {
+  return async (input, init) => {
+    const url = new URL(String(input));
+    const res = await base(input, init);
+    if (url.searchParams.get('shop_id') !== '101' || !res.ok) return res;
+    const body = await res.json();
+    if (url.pathname.endsWith('/sales/summary')) {
+      const d = body.data;
+      d.new_visit_count += 1;
+      const day = d.by_day.find((x) => x.date.endsWith('-02'));
+      day.payment_breakdown.push({ payment_method_id: 5, name: 'クレジットカード', amount: 12000, is_sales: true });
+      const sato = d.by_staff.find((x) => x.staff_id === 201);
+      sato.new_count += 1;
+      for (const row of [d, day, sato]) for (const k of ['digest_sales', 'received_sales']) row[k] += 12000;
+    }
+    if (url.pathname.endsWith('/marketing/reception-history') && !url.searchParams.get('cursor')) {
+      const month = url.searchParams.get('from').slice(0, 7);
+      const row = (o) => ({ shop_id: 101, status: 'completed', staff_id: 201, staff_name: '佐藤 美咲', visit_source_name: null, is_first_visit: false, joined: false, plans: [], amount: 0, consumed_amount: 0, payment_method_name: null, payment_splits: [], ...o });
+      body.data.push(
+        row({ appointment_id: 990201, customer_id: Number(`97${month.slice(2).replace('-', '')}`), customer_number: 'K9701', reserved_at: `${month}-14T13:00:00+09:00`, status: 'booked', classification: 'new', is_first_visit: true, visit_source_name: 'ホットペッパー' }),
+        row({ appointment_id: 990202, customer_id: 9001, reserved_at: `${month}-02T00:00:00+09:00`, classification: 'subscription_billing', amount: 12000, payment_method_name: 'クレジットカード' }),
+      );
+    }
+    return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  };
+}
+
+test('会計が済んでいない新規の予約: SalonOne と同じく新規に数え、内訳・新規台帳・確定の前の確認で知らせる。サブスク課金の行は来店に数えない', async () => {
+  globalThis.fetch = withOpenFirstVisit(fakeFetch(calls));
+  const s = await summary.buildSummary(null, { month: PREV, storeId: 'all' });
+  const central = s.stores.find((x) => x.storeId === 'store-1');
+  assert.equal(central.newCount, 4);
+  assert.equal(central.newVisitTotal, 4); // 経路別の内訳も売上分析の新規数と同じ
+  assert.equal(central.newVisits.hotpepper, 2);
+  assert.deepEqual(central.contract3ch, { visits: 2, contracts: 1, ratePct: 50 });
+  assert.equal(s.sources.find((x) => x.name === 'ホットペッパー').newVisits, 2);
+  assert.equal(central.treatmentCount, 6);
+  assert.equal(central.repeatCount, 3);
+  assert.equal(central.depositSales, 110000);
+  assert.equal(s.store.cashSales, 24000);
+  const sato = s.staff.find((r) => r.name === '佐藤 美咲').metrics;
+  assert.deepEqual({ n: sato.newCount, r: sato.repeatCount, t: sato.treatmentCount, v: sato.newVisitTotal }, { n: 3, r: 2, t: 4, v: 3 });
+  assert.equal(sato.consumedSales, 20000); // 施術消化売上には影響しない
+  const storeName = s.stores.find((x) => x.storeId === 'store-1').name;
+  assert.deepEqual(s.openNew.filter((x) => x.month === PREV), [{ month: PREV, storeId: 'store-1', storeName, dates: [`${PREV}-14`] }]);
+  assert.deepEqual((await summary.buildSummary(SATO, { month: PREV, storeId: 'all' })).openNew, []); // スタッフ本人には出さない
+
+  const leads = await import('../api/_lib/salonone/leads.js');
+  const list = await leads.buildLeads(null, { month: PREV, storeId: 'store-1' });
+  assert.equal(list.counts.total, 4);
+  assert.equal(list.counts.open, 1);
+  assert.deepEqual(list.rows.filter((r) => !r.settled).map((r) => [r.customerNumber, r.date, r.sourceName]), [['K9701', `${PREV}-14`, 'ホットペッパー']]);
 });
 
 test('今月これからの新規予約: 当月だけ、今日〜月末の新規の予約を媒体ごとに数える（キャンセルの取り直しも新規）', async () => {

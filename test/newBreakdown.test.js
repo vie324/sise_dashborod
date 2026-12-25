@@ -125,6 +125,17 @@ test('これからの新規予約: 期間内の「予約」の新規だけ・お
   ]);
 });
 
+test('これからの新規予約: もう新規に数えたお客様（SalonOne の「初回来店」の印がある。会計前でも）は入れない', () => {
+  const V = (o) => res({ isFirstVisit: false, ...o });
+  const range = { from: '2026-12-09', to: '2026-12-31', shopIds: null };
+  const ids = (list) => upcomingNewReservations(list, range).map((x) => x.r.customerId);
+  assert.deepEqual(ids([
+    V({ customerId: 'a' }), // これからの新規
+    V({ customerId: 'b', date: '2026-12-09', time: '09:00', isFirstVisit: true }), // 今日の、時刻を過ぎた予約（もう新規数に入っている）
+    V({ customerId: 'c', date: '2026-12-03', isFirstVisit: true }), V({ customerId: 'c', date: '2026-12-24', customerClass: 'existing' }), // 会計前の初回と、次の予約
+  ]), ['a']);
+});
+
 test('これからの新規予約の内訳: 媒体ごとの件数（多い順）と 3経路の合計、媒体名と違う来店経由の名前', () => {
   const b = upcomingBreakdown([
     { sourceName: 'ホットペッパー' }, { sourceName: 'HPB' }, { sourceName: 'Instagram' }, { sourceName: 'Googleマップ' }, { sourceName: '' },

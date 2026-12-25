@@ -6,6 +6,7 @@ import { showToast } from '../../ui/feedback.jsx';
 import { useStoreCash } from '../../lib/hooks.js';
 import { dateJa, dateTimeJa, num, signedYen, yen } from '../../lib/format.js';
 import { formatMonthJa } from '../../../shared/dates.js';
+import { DataWarnings, LoadError } from '../shared/ScopeBar.jsx';
 import { reconcileDaily } from './calc.js';
 
 // ============================================================
@@ -13,7 +14,7 @@ import { reconcileDaily } from './calc.js';
 // ------------------------------------------------------------
 // 1店舗・1ヶ月を日別に
 //   出納帳の現金売上（SalonOne から取り込んだ記録 + 手入力の現金売上）
-//   SalonOne の現金売上（/api/salonone?action=cash の days[].cashSales。受付履歴の現金の会計）
+//   SalonOne の現金売上（/api/salonone?action=cash の days[].cashSales。売上分析の日別の現金。現金のキャンセル料を含む）
 // を並べる。SalonOne が接続済みなら、ずれている日をここから取り込める
 // （1日 1件の入金として記録。手入力の売上がある日は二重になるので取り込まない）。
 // ============================================================
@@ -231,6 +232,8 @@ function StoreReconcile({ entries, month, storeId, storeName, isDayClosed, onImp
 
   if (!data) {
     if (cash.error && !cash.loading) {
+      // 1分あたりの利用上限に当たった時は、自動で読み直すまでの時間を出す
+      if (cash.error.retryAt) return <LoadError error={cash.error} />;
       return (
         <Banner tone="bad" title="SalonOne のデータを取得できませんでした"
           action={<Button size="sm" variant="secondary" icon="refresh-cw" onClick={() => cash.reload()}>再読み込み</Button>}>
@@ -279,6 +282,7 @@ function StoreReconcile({ entries, month, storeId, storeName, isDayClosed, onImp
           設定 &gt; SalonOne連携 で店舗を対応付けると、SalonOne の現金売上の表示と取り込みができます。
         </Banner>
       ) : null}
+      {demo ? null : <DataWarnings data={data} />}
       {!demo && data.cashUnknown && data.cashUnknown.length ? <UnknownCashBanner list={data.cashUnknown} /> : null}
       {canImport ? <ImportPanel count={importable.length} amount={importAmount} busy={busy} onImportAll={() => runImport(importable.map((r) => r.date))} /> : null}
 
@@ -314,7 +318,8 @@ function StoreReconcile({ entries, month, storeId, storeName, isDayClosed, onImp
         <p className="flex items-start gap-1.5 px-4 pt-3 text-[11px] leading-relaxed text-muted sm:px-5">
           <Icon name="info" size={13} className="mt-px shrink-0" />
           出納帳の現金売上は、SalonOne から取り込んだ記録と、手入力した現金の売上（施術売上・サブスク月額・回数券販売・物販）の合計です。
-          釣銭の補充や金庫・小口への入金は売上ではないので含めません。差額がマイナスの日は記録漏れ、プラスの日は二重の記録がないか確認してください。
+          釣銭の補充や金庫・小口への入金は売上ではないので含めません。SalonOne の現金売上は、売上分析の日別の決済方法の「現金」です
+          （現金で受け取ったキャンセル料を含み、現金で返した分は差し引いた金額）。差額がマイナスの日は記録漏れ、プラスの日は二重の記録がないか確認してください。
         </p>
       </Card>
     </div>

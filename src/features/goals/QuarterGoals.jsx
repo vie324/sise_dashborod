@@ -127,7 +127,8 @@ export default function QuarterGoals() {
   const monthData = shownMonths.map((m, i) => (m ? sums[i].data : null));
   const loading = shownMonths.some((m, i) => m && !sums[i].data);
   const latest = [...monthData].reverse().find(Boolean) || null;
-  const error = sums.map((s) => s.error).find(Boolean);
+  // 読めなかった月（その月の分が合計に入っていないので、ほかの月が読めていても知らせる）
+  const failed = shownMonths.map((m, i) => (m && !sums[i].data ? sums[i].error : null)).find(Boolean);
 
   // 単月の目標（内訳の表示用）
   const g0 = useGoals(months[0]);
@@ -198,7 +199,7 @@ export default function QuarterGoals() {
           ) : null}
         </div>
       </div>
-      <DataWarnings data={latest} error={error} />
+      <DataWarnings data={failed ? null : latest} error={failed} />
       {timing === 'future' ? (
         <div className="mb-4 flex items-center gap-2 rounded-xl border border-line bg-surface px-3.5 py-2.5 text-[13px] text-ink-2">
           <Icon name="calendar-clock" size={16} className="text-muted" />{periodLabel}はまだ始まっていません。先に目標を決めておけます。

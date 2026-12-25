@@ -9,6 +9,7 @@ import { navigate } from '../../app/router.js';
 import { buildGoalPlan, monthFrequency, CONTRACT_VISITS } from '../../../shared/goal-plan.js';
 import { monthOf, monthProgress, formatMonthJa, monthsBetween } from '../../../shared/dates.js';
 import ConsumedBasisNote from '../shared/ConsumedBasisNote.jsx';
+import { LoadError } from '../shared/ScopeBar.jsx';
 
 // ============================================================
 // 特別目標の「達成までの道すじ」
@@ -389,7 +390,7 @@ function NewCountPlan({ plan }) {
 /** 道すじの本体（特別目標カードの下半分） */
 export function GoalPlanView({ goal, plan, trend, loading, error }) {
   if (loading) return <Skeleton className="h-64 rounded-xl" />;
-  if (error && !trend) return <Banner tone="bad" title="過去の実績を取得できませんでした">{error.message || String(error)}</Banner>;
+  if (error && !trend) return <LoadError error={error} title="過去の実績を取得できませんでした" className="" />;
   if (!plan || !trend) return null;
   const format = METRIC_FORMAT[goal.metric];
   let body = null;
