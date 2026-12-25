@@ -78,6 +78,8 @@ module.exports = {
         'sheet-up': { from: { transform: 'translateY(100%)' }, to: { transform: 'none' } },
         // transform を使うと、画面の中の position:fixed（スマホの記帳ボタンなど）の基準がずれるので不透明度だけ
         'page-in': { from: { opacity: '0' }, to: { opacity: '1' } },
+        // 読み込み中に上部バーの下を流れる細い線
+        'loading-line': { from: { transform: 'translateX(-100%)' }, to: { transform: 'translateX(300%)' } },
       },
       animation: {
         'fade-in': 'fade-in .18s ease-out both',
@@ -85,6 +87,7 @@ module.exports = {
         'sheet-up': 'sheet-up .26s cubic-bezier(.16,1,.3,1) both',
         'page-in': 'page-in .22s ease-out both',
         'ping-slow': 'ping 1.8s cubic-bezier(0,0,.2,1) infinite',
+        'loading-line': 'loading-line 1.1s ease-in-out infinite',
       },
     },
   },

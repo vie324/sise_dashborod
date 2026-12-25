@@ -20,7 +20,7 @@ export function Delta({ value, goodWhenUp = true, suffix = '前月比', classNam
   const good = goodWhenUp ? up : down;
   const bad = goodWhenUp ? down : up;
   return (
-    <span className={cx('inline-flex items-center gap-0.5 text-xs font-semibold', good ? 'text-[var(--text-good)]' : bad ? 'text-[var(--text-bad)]' : 'text-muted', className)}>
+    <span className={cx('inline-flex items-center gap-0.5 whitespace-nowrap text-xs font-semibold', good ? 'text-[var(--text-good)]' : bad ? 'text-[var(--text-bad)]' : 'text-muted', className)}>
       <Icon name={up ? 'trending-up' : down ? 'trending-down' : 'minus'} size={13} strokeWidth={2.2} />
       {signedPct(v)}
       {suffix ? <span className="ml-0.5 font-medium text-muted">{suffix}</span> : null}
@@ -28,20 +28,23 @@ export function Delta({ value, goodWhenUp = true, suffix = '前月比', classNam
   );
 }
 
-export function StatTile({ label, value, sub, delta, deltaSuffix = '前月比', goodWhenUp = true, icon, trend, loading, className = '', children, onClick }) {
-  const Tag = onClick ? 'button' : 'div';
+/**
+ * @param {() => void} [onClick] 押すと詳しい画面を開く。中に別のボタンを置く時は、そのボタンに relative を付ける
+ *   （タイル全体のボタンの上に出す。ボタンの中にボタンは置けないため、全体に広げた透明なボタンを敷いている）
+ * @param {string} [openLabel] 押すと何が開くか（読み上げ用）
+ * @param {string} [openIcon]  右上の印（別の画面を開く時は矢印）
+ */
+export function StatTile({ label, value, sub, delta, deltaSuffix = '前月比', goodWhenUp = true, icon, trend, loading, className = '', children, onClick, openLabel, openIcon = 'chevron-right' }) {
   return (
-    <Tag
-      type={onClick ? 'button' : undefined}
-      onClick={onClick}
-      className={cx('card card-pad flex min-w-0 flex-col text-left', onClick ? 'transition-colors hover:border-line-strong' : '', className)}
-    >
+    <div className={cx('card card-pad relative flex min-w-0 flex-col text-left', onClick ? 'transition-colors hover:border-line-strong active:bg-surface-2' : '', className)}>
+      {onClick ? <button type="button" onClick={onClick} aria-label={openLabel || `${label}の詳しい数字を開く`} className="absolute inset-0 !rounded-2xl" /> : null}
       <div className="flex items-center justify-between gap-2">
         <span className="flex min-w-0 items-center gap-1.5 text-xs font-semibold text-ink-2">
-          {icon ? <Icon name={icon} size={14} className="text-muted" /> : null}
+          {icon ? <Icon name={icon} size={14} className="shrink-0 text-muted" /> : null}
           <span className="truncate">{label}</span>
         </span>
         {trend && trend.length > 1 ? <Sparkline values={trend} width={64} height={22} /> : null}
+        {onClick ? <Icon name={openIcon} size={14} className="-mr-1 shrink-0 text-muted" /> : null}
       </div>
       {loading ? (
         <Skeleton className="mt-3 h-7 w-28" />
@@ -53,7 +56,7 @@ export function StatTile({ label, value, sub, delta, deltaSuffix = '前月比', 
         {sub ? <span className="min-w-0">{sub}</span> : null}
       </div>
       {children}
-    </Tag>
+    </div>
   );
 }
 
