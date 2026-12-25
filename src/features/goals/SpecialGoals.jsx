@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useApp } from '../../app/state.jsx';
 import { useTrend } from '../../lib/hooks.js';
 import { isAdminLike } from '../../lib/access.js';
 import { Card, Button, Modal, Field, Input, Select, Textarea, EmptyState, Skeleton, Badge, cx } from '../../ui/primitives.jsx';
 import { Meter, StatusPill } from '../../ui/stats.jsx';
+import NumberInput from '../../ui/number.jsx';
 import { MonthPicker, StorePicker } from '../../ui/pickers.jsx';
 import { showToast, confirmDialog } from '../../ui/feedback.jsx';
 import Icon from '../../ui/Icon.jsx';
@@ -28,30 +29,28 @@ const TRACK = {
 // ------------------------------------------------------------
 // 編集モーダル
 // ------------------------------------------------------------
-function SpecialGoalModal({ open, onClose, goal, onSave }) {
+function SpecialGoalModal({ onClose, goal, onSave }) {
   const { stores, storeId, today } = useApp();
   const thisMonth = monthOf(today);
-  const [form, setForm] = useState({});
+  // 開いた時の内容（途中で店舗の一覧などが読み直されても、入力した内容は変えない）
+  const [initial] = useState(() => ({
+    storeId: goal ? goal.storeId : storeId !== 'all' ? storeId : (stores[0] ? String(stores[0].id) : ''),
+    metric: goal ? goal.metric : 'consumedSales',
+    target: goal ? String(goal.target) : '',
+    deadline: goal ? goal.deadline : addMonths(thisMonth, 2),
+    title: goal ? goal.title : '',
+    memo: goal ? goal.memo || '' : '',
+  }));
+  const [form, setForm] = useState(initial);
   const [busy, setBusy] = useState(false);
-  useEffect(() => {
-    if (!open) return;
-    const firstStore = storeId !== 'all' ? storeId : (stores[0] ? String(stores[0].id) : '');
-    setForm({
-      storeId: goal ? goal.storeId : firstStore,
-      metric: goal ? goal.metric : 'consumedSales',
-      target: goal ? String(goal.target) : '',
-      deadline: goal ? goal.deadline : addMonths(thisMonth, 2),
-      title: goal ? goal.title : '',
-      memo: goal ? goal.memo || '' : '',
-    });
-  }, [open, goal, storeId, stores, thisMonth]);
+  const dirty = JSON.stringify(form) !== JSON.stringify(initial);
   const set = (k) => (e) => setForm((f) => ({ ...f, [k]: e.target.value }));
   const metric = specialMetric(form.metric);
-  const targetNum = Number(String(form.target || '').replace(/[,，円名\s]/g, ''));
+  const targetNum = Number(form.target || 0);
   const placeholderTitle = targetNum > 0 ? defaultSpecialTitle(form.metric, targetNum, form.deadline, thisMonth) : '例: 12月までに月売上100万円！';
 
   // 参考: その店舗の直近3ヶ月の平均と過去最高
-  const trend = useTrend(open && form.storeId ? thisMonth : null, form.storeId || null, 12);
+  const trend = useTrend(form.storeId ? thisMonth : null, form.storeId || null, 12);
   const base = useMemo(() => (trend.data ? goalBaseline(trend.data.months.filter((m) => !m.future && m.month < thisMonth)) : null), [trend.data, thisMonth]);
   const reference = (() => {
     if (!base) return null;
@@ -74,7 +73,7 @@ function SpecialGoalModal({ open, onClose, goal, onSave }) {
     }
   };
   return (
-    <Modal open={open} onClose={onClose} title={goal ? '特別目標を編集' : '特別目標を追加'}
+    <Modal open onClose={onClose} dirty={dirty} title={goal ? '特別目標を編集' : '特別目標を追加'}
       footer={<><Button variant="ghost" onClick={onClose}>キャンセル</Button><Button variant="primary" onClick={save} loading={busy}>保存</Button></>}>
       <div className="grid gap-4 sm:grid-cols-2">
         <Field label="店舗" required>
@@ -103,7 +102,7 @@ function SpecialGoalModal({ open, onClose, goal, onSave }) {
             targetNum > 0 && form.metric === 'consumedSales' ? `施術 約${num(Math.ceil(targetNum / INCENTIVE_RULES.unitPrice))}回/月（1回 ${yen(INCENTIVE_RULES.unitPrice)}）` : null,
             reference ? `参考: ${reference}` : null,
           ].filter(Boolean).join(' ・ ') || null}>
-          <Input inputMode="numeric" value={form.target || ''} onChange={set('target')} placeholder={metric.unit === 'yen' ? '例: 1000000' : '例: 150'} />
+          <NumberInput value={form.target || ''} onChange={(v) => setForm((f) => ({ ...f, target: v }))} aria-label="目標の値" placeholder={metric.unit === 'yen' ? '例: 1,000,000' : '例: 150'} />
         </Field>
         <Field label="タイトル" hint="空欄なら自動で付けます" className="sm:col-span-2">
           <Input value={form.title || ''} onChange={set('title')} maxLength={60} placeholder={placeholderTitle} />
@@ -261,9 +260,8 @@ export default function SpecialGoals({ goalsRes }) {
         </details>
       ) : null}
 
-      {owner ? (
-        <SpecialGoalModal open={!!editing} onClose={() => setEditing(null)} goal={editing && editing.id ? editing : null}
-          onSave={(values) => goalsRes.save(values)} />
+      {owner && editing ? (
+        <SpecialGoalModal onClose={() => setEditing(null)} goal={editing.id ? editing : null} onSave={(values) => goalsRes.save(values)} />
       ) : null}
     </div>
   );

@@ -1,16 +1,18 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useApp } from '../../app/state.jsx';
 import { useSummary, useGoals, useQuarterGoals } from '../../lib/hooks.js';
-import { currentAccess, isManagerOrAbove, isAdminLike } from '../../lib/access.js';
+import { isManagerOrAbove } from '../../lib/access.js';
 import { Card, Button, EmptyState, Skeleton, cx } from '../../ui/primitives.jsx';
 import { StorePicker } from '../../ui/pickers.jsx';
 import { showToast, confirmDialog } from '../../ui/feedback.jsx';
 import Icon from '../../ui/Icon.jsx';
-import { yen, yenShort, num, pct, signedYen } from '../../lib/format.js';
+import { yen, signedYen } from '../../lib/format.js';
 import { addMonths, monthOf, monthsBetween, quarterStart, quarterMonths, quarterProgress, formatQuarterJa } from '../../../shared/dates.js';
-import { INCENTIVE_RULES } from '../../../shared/incentive-rules.js';
 import { DataStamp, DataWarnings } from '../shared/ScopeBar.jsx';
-import { GoalRow, StoreGoalModal, StaffGoalModal, tierOf, UnlinkedBadge } from './parts.jsx';
+import { NO_GOALS, STAFF_FIELDS, STORE_FIELDS, StoreGoalModal, StaffGoalModal, UnsetNotice, canEditStaff, canEditStore, copyGoals } from './parts.jsx';
+import StoreGoals from './StoreGoals.jsx';
+import StaffGoals from './StaffGoals.jsx';
+import GoalBulk from './GoalBulk.jsx';
 
 // ============================================================
 // 3ヶ月の目標（1〜3月・4〜6月・7〜9月・10〜12月）
@@ -113,7 +115,7 @@ export default function QuarterGoals() {
   const { month, setMonth, storeId, setStoreId, stores, canSelectAll, allStoresLabel, today, storeName } = useApp();
   const thisMonth = monthOf(today);
   const start = quarterStart(month);
-  const months = quarterMonths(start);
+  const months = useMemo(() => quarterMonths(start), [start]);
   // 期を移ったら、表示中の月もその期に合わせる（今月を含む期なら今月）
   const setStart = (s) => setMonth(quarterMonths(s).includes(thisMonth) ? thisMonth : s);
   const maxStart = quarterStart(addMonths(thisMonth, 3));
@@ -125,7 +127,8 @@ export default function QuarterGoals() {
   const s2 = useSummary(shownMonths[2], storeId);
   const sums = [s0, s1, s2];
   const monthData = shownMonths.map((m, i) => (m ? sums[i].data : null));
-  const loading = shownMonths.some((m, i) => m && !sums[i].data);
+  const loading = shownMonths.some((m, i) => m && !sums[i].data && !sums[i].error);
+  const updating = shownMonths.some((m, i) => m && sums[i].loading);
   const latest = [...monthData].reverse().find(Boolean) || null;
   // 読めなかった月（その月の分が合計に入っていないので、ほかの月が読めていても知らせる）
   const failed = shownMonths.map((m, i) => (m && !sums[i].data ? sums[i].error : null)).find(Boolean);
@@ -134,36 +137,48 @@ export default function QuarterGoals() {
   const g0 = useGoals(months[0]);
   const g1 = useGoals(months[1]);
   const g2 = useGoals(months[2]);
-  const monthlyDocs = [g0, g1, g2].map((g) => g.shown || { stores: {}, staff: {} });
+  const monthlyDocs = [g0, g1, g2].map((g) => g.shown || NO_GOALS);
   const qRes = useQuarterGoals(start);
-  const goals = qRes.shown || { stores: {}, staff: {} };
+  const goals = qRes.shown || NO_GOALS;
+  const ready = qRes.ready && !qRes.stale;
 
   const [editStore, setEditStore] = useState(null);
   const [editStaff, setEditStaff] = useState(null);
+  const [bulk, setBulk] = useState(null); // 'store' | 'staff'
   const [busy, setBusy] = useState('');
   const manager = isManagerOrAbove();
+  // 参考に出す前の 3ヶ月の目標（入力の画面を開いた時だけ読む）
+  const prevGoals = useQuarterGoals(addMonths(start, -3), { enabled: !!(editStore || editStaff || bulk) }).data || NO_GOALS;
 
   const diffStart = monthsBetween(quarterStart(thisMonth), start);
   const timing = diffStart > 0 ? 'future' : diffStart < 0 ? 'past' : 'current';
-  const progress = quarterProgress(start, latest ? latest.asOf : today);
+  const asOf = latest ? latest.asOf : today;
+  const progress = useMemo(() => quarterProgress(start, asOf), [start, asOf]);
   const periodLabel = formatQuarterJa(start);
 
   const storeRows = latest ? latest.stores : (storeId === 'all' ? stores : stores.filter((s) => String(s.id) === storeId)).map((s) => ({ storeId: String(s.id), name: s.name }));
-  const canEditStore = (sid) => isAdminLike() || (manager && currentAccess && currentAccess.storeIds.includes(sid));
-  const canEditStaff = (row) => !!row.staffId && (isAdminLike() || manager || (currentAccess && row.staffId === currentAccess.staffId));
-  const staff = staffTotals(monthData);
+  const storeItems = storeRows.map((s) => {
+    const goal = goals.stores[s.storeId] || null;
+    const t = storeTotals(monthData, s.storeId);
+    const monthlyGoals = Object.fromEntries(months.map((m, i) => [m, monthlyDocs[i].stores[s.storeId] && monthlyDocs[i].stores[s.storeId].consumedSales]));
+    return {
+      store: { storeId: s.storeId, name: s.name || storeName(s.storeId) }, goal,
+      actual: { consumedSales: t.consumedSales, depositSales: t.depositSales, newVisits: t.visits, contractRatePct: t.ratePct, memberCount: t.memberCount },
+      canEdit: canEditStore(s.storeId),
+      extra: goal || Object.values(monthlyGoals).some(Boolean)
+        ? <MonthBreakdown months={months} actual={t.byMonth} monthlyGoals={monthlyGoals} quarterTarget={goal && goal.consumedSales} thisMonth={thisMonth} /> : null,
+    };
+  });
+  const staffItems = staffTotals(monthData).map(({ row, consumedSales, depositSales, byMonth }) => ({
+    row, goal: (row.staffId && goals.staff[row.staffId]) || null, canEdit: canEditStaff(row), sales: consumedSales, deposit: depositSales,
+    months: timing === 'future' ? null : months.map((m) => ({ label: mLabel(m), value: monthsBetween(m, thisMonth) >= 0 ? byMonth[m] || 0 : null })),
+  }));
+  const editableStores = storeItems.filter((x) => x.canEdit);
+  const editableStaff = staffItems.filter((x) => x.canEdit);
+  const unset = manager && ready && latest && timing !== 'past'
+    ? { stores: editableStores.filter((x) => !x.goal).length, staff: editableStaff.filter((x) => !x.goal).length } : { stores: 0, staff: 0 };
+  const hasGoals = Object.keys(goals.stores).length + Object.keys(goals.staff).length > 0;
 
-  const copyPrev = async () => {
-    setBusy('copy');
-    try {
-      const r = await qRes.copyFrom(addMonths(start, -3));
-      showToast(r.copied > 0 ? `前の 3ヶ月の目標を ${r.copied}件コピーしました` : 'コピーできる前の 3ヶ月の目標はありませんでした', r.copied > 0 ? 'success' : 'info');
-    } catch (e) {
-      showToast(e.message, 'error');
-    } finally {
-      setBusy('');
-    }
-  };
   const split = async () => {
     const ok = await confirmDialog({
       title: '単月の目標に振り分けますか？',
@@ -183,111 +198,56 @@ export default function QuarterGoals() {
       setBusy('');
     }
   };
+  const refsOf = (goal) => [{ label: '前の 3ヶ月の目標', values: goal }];
+  const sources = [{ label: '前の 3ヶ月の目標', short: '前の期の目標', of: (id) => prevGoals[bulk === 'staff' ? 'staff' : 'stores'][id] || null }];
+  const bulkButton = (scope, list) => (manager && list.length > 1 ? <Button size="sm" icon="table-2" disabled={!ready} onClick={() => setBulk(scope)}>まとめて入力</Button> : null);
 
   return (
     <div>
       <div className="mb-3 flex flex-wrap items-center gap-2 sm:mb-4">
         <QuarterPicker value={start} onChange={setStart} min="2025-01" max={maxStart} />
-        <StorePicker value={storeId} onChange={setStoreId} stores={stores} allowAll={canSelectAll} allLabel={allStoresLabel} />
-        <div className="flex min-w-0 flex-1 flex-wrap items-center justify-end gap-2">
-          {latest ? <DataStamp data={latest} /> : null}
-          {manager ? (
-            <>
-              <Button size="sm" icon="copy" onClick={copyPrev} loading={busy === 'copy'}>前の 3ヶ月をコピー</Button>
-              <Button size="sm" icon="split" onClick={split} loading={busy === 'split'}>単月に振り分け</Button>
-            </>
-          ) : null}
+        <StorePicker value={storeId} onChange={setStoreId} stores={stores} allowAll={canSelectAll} allLabel={allStoresLabel} className="flex-1 sm:flex-none" />
+        <div className="flex min-w-0 grow basis-full flex-wrap items-center justify-between gap-2 sm:basis-0 sm:justify-end">
+          {latest ? <DataStamp data={latest} loading={updating} /> : <span />}
+          {manager && hasGoals ? <Button size="sm" icon="split" onClick={split} loading={busy === 'split'} disabled={!ready}>単月の目標に振り分け</Button> : null}
         </div>
       </div>
       <DataWarnings data={failed ? null : latest} error={failed} />
       {timing === 'future' ? (
         <div className="mb-4 flex items-center gap-2 rounded-xl border border-line bg-surface px-3.5 py-2.5 text-[13px] text-ink-2">
-          <Icon name="calendar-clock" size={16} className="text-muted" />{periodLabel}はまだ始まっていません。先に目標を決めておけます。
+          <Icon name="calendar-clock" size={16} className="shrink-0 text-muted" />{periodLabel}はまだ始まっていません。先に目標を決めておけます。
         </div>
       ) : null}
+      <UnsetNotice stores={unset.stores} staff={unset.staff} period={periodLabel} copyLabel="前の 3ヶ月をコピー" copying={busy === 'copy'} disabled={!ready}
+        onCopy={async () => { setBusy('copy'); await copyGoals(() => qRes.copyFrom(addMonths(start, -3)), '前の 3ヶ月'); setBusy(''); }}
+        onBulk={() => setBulk(unset.stores && editableStores.length > 1 ? 'store' : 'staff')} />
 
-      <h2 className="mb-2 mt-2 flex items-center gap-2 text-sm font-bold text-ink"><Icon name="store" size={16} className="text-muted" />店舗の 3ヶ月の目標</h2>
-      {loading && !latest ? <Skeleton className="mb-6 h-48 rounded-2xl" /> : (
-        <div className={cx('mb-6 grid gap-4 lg:grid-cols-2', loading ? 'opacity-60' : '')}>
-          {storeRows.map((s) => {
-            const goal = goals.stores[s.storeId];
-            const t = storeTotals(monthData, s.storeId);
-            const monthlyGoals = Object.fromEntries(months.map((m, i) => [m, monthlyDocs[i].stores[s.storeId] && monthlyDocs[i].stores[s.storeId].consumedSales]));
-            return (
-              <Card key={s.storeId} title={s.name || storeName(s.storeId)} icon="store" subtitle={periodLabel}
-                actions={canEditStore(s.storeId) ? <Button size="sm" icon={goal ? 'pencil' : 'plus'} onClick={() => setEditStore(s)}>{goal ? '編集' : '目標を設定'}</Button> : null}>
-                {goal ? (
-                  <div className="divide-y divide-line">
-                    <GoalRow label="施術消化売上（3ヶ月の合計）" actual={t.consumedSales} target={goal.consumedSales} format={yen} progress={progress} timing={timing} perDayUnit={yen} />
-                    {goal.depositSales ? (
-                      <GoalRow label="入金売上（3ヶ月の合計）" actual={t.depositSales} target={goal.depositSales} format={yen} progress={progress} timing={timing} perDayUnit={yen} />
-                    ) : null}
-                    <GoalRow label="新規来店（3経路・3ヶ月の合計）" actual={t.visits} target={goal.newVisits} format={(v) => `${num(v)}名`} progress={progress} timing={timing} perDayUnit={(v) => `${num(v)}名`} />
-                    {goal.contractRatePct ? (
-                      <GoalRow label="契約率（3経路・3ヶ月の通算）" kind="level" actual={t.ratePct} target={goal.contractRatePct}
-                        format={(v) => pct(v)} gapLabel={(g) => `${num(g, 1)}pt`} progress={progress} timing={timing} />
-                    ) : null}
-                    {goal.memberCount ? (
-                      <GoalRow label="会員数（期末）" kind="level" actual={t.memberCount} target={goal.memberCount} format={(v) => `${num(v)}名`}
-                        gapLabel={(g) => `${num(g)}名`} progress={progress} timing={timing} />
-                    ) : null}
-                    {goal.memo ? <p className="pt-3 text-xs leading-relaxed text-ink-2"><Icon name="sticky-note" size={13} className="mr-1 inline text-muted" />{goal.memo}</p> : null}
-                  </div>
-                ) : (
-                  <EmptyState compact icon="target" title="3ヶ月の目標が未設定です" message={canEditStore(s.storeId) ? '3ヶ月の合計の施術消化売上・入金売上・新規来店と、契約率・期末の会員数の目標を設定できます' : '店長・マネージャー・オーナーが設定します'} />
-                )}
-                <MonthBreakdown months={months} actual={t.byMonth} monthlyGoals={monthlyGoals} quarterTarget={goal && goal.consumedSales} thisMonth={thisMonth} />
-              </Card>
-            );
-          })}
-        </div>
-      )}
-
-      <h2 className="mb-2 flex items-center gap-2 text-sm font-bold text-ink"><Icon name="users" size={16} className="text-muted" />{manager ? 'スタッフの 3ヶ月の目標' : 'あなたの 3ヶ月の目標'}</h2>
-      {loading && !latest ? <Skeleton className="h-48 rounded-2xl" /> : staff.length === 0 ? (
-        <Card><EmptyState icon="users" title="表示できるスタッフがいません" message={timing === 'future' ? 'この 3ヶ月が始まると実績が表示されます' : manager ? 'SalonOne のスタッフとダッシュボードのスタッフを連携してください（設定 > SalonOne連携）' : 'SalonOne のスタッフと連携されていません'} /></Card>
-      ) : (
-        <div className={cx('grid gap-3 md:grid-cols-2', loading ? 'opacity-60' : '')}>
-          {staff.map(({ row, consumedSales, depositSales, byMonth }) => {
-            const goal = row.staffId ? goals.staff[row.staffId] : null;
-            const target = goal ? goal.consumedSales : null;
-            const tier = tierOf(target, 3);
-            return (
-              <Card key={row.key}>
-                <div className="flex items-start justify-between gap-3">
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-2 font-semibold text-ink">{row.name}<UnlinkedBadge row={row} /></div>
-                    <div className="text-[11px] text-muted">{row.storeName}{tier ? ` ・ 毎月のランク ${yen(tier.amount)} 相当` : ''}</div>
-                  </div>
-                  {canEditStaff(row) ? <Button size="sm" variant={goal ? 'secondary' : 'subtle'} icon={goal ? 'pencil' : 'plus'} onClick={() => setEditStaff(row)}>{goal ? '編集' : '目標を設定'}</Button> : null}
-                </div>
-                <div className="mt-3">
-                  <GoalRow label="施術消化売上（3ヶ月の合計）" actual={consumedSales} target={target} format={yen} progress={progress} timing={timing}
-                    perDayUnit={(v) => `${yen(v)}（${(v / INCENTIVE_RULES.unitPrice).toFixed(1)}回）`} />
-                </div>
-                {goal && goal.depositSales ? (
-                  <div className="mt-3 border-t border-line pt-3">
-                    <GoalRow label="入金売上（3ヶ月の合計）" actual={depositSales} target={goal.depositSales} format={yen} progress={progress} timing={timing} perDayUnit={yen} />
-                  </div>
-                ) : null}
-                <div className="mt-2 flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] text-ink-2">
-                  {months.map((m) => (
-                    <span key={m} className="num">{mLabel(m)} {monthsBetween(m, thisMonth) >= 0 ? yenShort(byMonth[m] || 0) : '—'}</span>
-                  ))}
-                </div>
-                {goal && goal.memo ? <p className="mt-2 text-xs leading-relaxed text-ink-2"><Icon name="sticky-note" size={13} className="mr-1 inline text-muted" />{goal.memo}</p> : null}
-              </Card>
-            );
-          })}
-        </div>
-      )}
+      <div className={cx('transition-opacity', (loading && latest) || qRes.stale ? 'opacity-60' : '')}>
+        {(loading && !latest) || !qRes.shown ? (qRes.error ? null : <Skeleton className="mb-6 h-48 rounded-2xl" />) : (
+          <StoreGoals title="店舗の 3ヶ月の目標" items={storeItems} timing={timing} progress={progress} quarter ready={ready} onEdit={setEditStore} actions={bulkButton('store', editableStores)} />
+        )}
+        {(loading && !latest) || !qRes.shown ? (qRes.error ? null : <Skeleton className="h-48 rounded-2xl" />) : staffItems.length === 0 ? (
+          <Card><EmptyState icon="users" title="表示できるスタッフがいません" message={timing === 'future' ? 'この 3ヶ月が始まると実績が表示されます' : manager ? 'SalonOne のスタッフとダッシュボードのスタッフを連携してください（設定 > SalonOne連携）' : 'SalonOne のスタッフと連携されていません'} /></Card>
+        ) : (
+          <StaffGoals title={manager ? 'スタッフの 3ヶ月の目標' : 'あなたの 3ヶ月の目標'} items={staffItems} months={3} timing={timing} progress={progress} name="quarter" manager={manager} ready={ready}
+            csvName={['目標', `${months[0]}から3ヶ月`]} onEdit={setEditStaff} actions={bulkButton('staff', editableStaff)} />
+        )}
+      </div>
 
       <StoreGoalModal open={!!editStore} onClose={() => setEditStore(null)} store={editStore} period="quarter" periodLabel={periodLabel}
-        goal={editStore ? goals.stores[editStore.storeId] : null}
+        goal={editStore ? goals.stores[editStore.storeId] : null} refs={editStore ? refsOf(prevGoals.stores[editStore.storeId]) : null}
         onSave={(values) => qRes.save('store', editStore.storeId, values)} />
       <StaffGoalModal open={!!editStaff} onClose={() => setEditStaff(null)} row={editStaff} period="quarter" periodLabel={periodLabel}
-        goal={editStaff && editStaff.staffId ? goals.staff[editStaff.staffId] : null}
+        goal={editStaff && editStaff.staffId ? goals.staff[editStaff.staffId] : null} refs={editStaff ? refsOf(prevGoals.staff[editStaff.staffId]) : null}
         onSave={(values) => qRes.save('staff', editStaff.staffId, values)} />
+      {bulk && ready ? (
+        <GoalBulk key={bulk} scope={bulk} months={3} fields={bulk === 'staff' ? STAFF_FIELDS : STORE_FIELDS} sources={sources} periodLabel={`${periodLabel}の合計`}
+          title={bulk === 'staff' ? 'スタッフの 3ヶ月の目標をまとめて入力' : '店舗の 3ヶ月の目標をまとめて入力'}
+          rows={bulk === 'staff'
+            ? editableStaff.map((x) => ({ id: x.row.staffId, name: x.row.name, group: x.row.storeName || '所属なし', storeId: x.row.storeId, goal: x.goal, row: x.row }))
+            : editableStores.map((x) => ({ id: x.store.storeId, name: x.store.name, group: '', storeId: x.store.storeId, goal: x.goal }))}
+          storeGoal={(id) => goals.stores[id] || null} onSave={qRes.saveMany} onClose={() => setBulk(null)} />
+      ) : null}
     </div>
   );
 }
