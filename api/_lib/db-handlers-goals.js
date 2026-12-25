@@ -28,6 +28,7 @@ const NUMERIC_FIELDS = ['consumedSales', 'depositSales', 'treatmentCount', 'newV
 const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
 const SPECIAL_KEY = 'goals.special';
 const SPECIAL_MAX = 100;
+const SET_MANY_MAX = 300; // まとめて入力で一度に保存できる件数
 const keyOf = (period, month) => (period === 'quarter' ? `goals.q.${month}` : `goals.${month}`);
 const periodOf = (v) => (v === 'quarter' ? 'quarter' : 'month');
 
@@ -99,17 +100,21 @@ async function filterForViewer(doc, staffCtx) {
   return { ...doc, stores, staff };
 }
 
-async function canEdit(staffCtx, scope, targetId) {
-  if (isAdminOrOwner(staffCtx)) return true;
+/**
+ * 目標を設定できるかの判定を作る（スタッフの所属店舗は、まとめて 1回で読む）
+ * @param {string[]} staffIds 判定するスタッフ
+ * @returns {(scope:'store'|'staff', targetId:string) => boolean}
+ */
+async function editRights(staffCtx, staffIds = []) {
+  if (isAdminOrOwner(staffCtx)) return () => true;
+  const manager = isStoreManagerRole(staffCtx.role);
   const myStores = new Set((staffCtx.storeIds || []).map(String));
-  if (scope === 'store') return isStoreManagerRole(staffCtx.role) && myStores.has(String(targetId));
-  if (scope === 'staff') {
-    if (targetId === staffCtx.staffId) return true;
-    if (!isStoreManagerRole(staffCtx.role)) return false;
-    const map = await staffStoreIds([targetId]);
-    return (map.get(targetId) || []).some((s) => myStores.has(s));
-  }
-  return false;
+  const map = manager ? await staffStoreIds([...new Set(staffIds)].filter((id) => id !== staffCtx.staffId)) : new Map();
+  return (scope, targetId) => {
+    if (scope === 'store') return manager && myStores.has(String(targetId));
+    if (scope !== 'staff') return false;
+    return targetId === staffCtx.staffId || (manager && (map.get(targetId) || []).some((s) => myStores.has(s)));
+  };
 }
 
 // ------------------------------------------------------------
@@ -134,6 +139,7 @@ function splitGoal(goal, index) {
 
 async function splitQuarter(start, staffCtx, operator) {
   const src = await filterForViewer(await readGoals('quarter', start), staffCtx);
+  const canEdit = await editRights(staffCtx, Object.keys(src.staff));
   let filled = 0;
   let skipped = 0;
   const months = quarterMonths(start);
@@ -143,7 +149,7 @@ async function splitQuarter(start, staffCtx, operator) {
     for (const [scope, bucketKey] of [['store', 'stores'], ['staff', 'staff']]) {
       for (const [id, goal] of Object.entries(src[bucketKey])) {
         if (doc[bucketKey][id]) { skipped += 1; continue; } // 決めてある単月の目標は上書きしない
-        if (!(await canEdit(staffCtx, scope, id))) continue;
+        if (!canEdit(scope, id)) continue;
         const values = sanitizeGoal(splitGoal(goal, i));
         if (Object.keys(values).length === 0) continue;
         doc[bucketKey][id] = { ...values, updatedAt: new Date().toISOString(), updatedBy: operator };
@@ -270,7 +276,7 @@ export async function goalsPost(body, staffCtx) {
       const scope = body.scope === 'staff' ? 'staff' : body.scope === 'store' ? 'store' : '';
       const targetId = String(body.targetId || '');
       if (!scope || !targetId) return { error: 'scope と targetId が必要です' };
-      if (!(await canEdit(staffCtx, scope, targetId))) return { error: 'この目標を設定する権限がありません' };
+      if (!(await editRights(staffCtx, scope === 'staff' ? [targetId] : []))(scope, targetId)) return { error: 'この目標を設定する権限がありません' };
       const doc = await readGoals(period, month);
       const bucket = scope === 'store' ? doc.stores : doc.staff;
       const goal = sanitizeGoal(body.values || {});
@@ -281,18 +287,44 @@ export async function goalsPost(body, staffCtx) {
       await writeGoals(period, month, doc);
       return { success: true, period, month, scope, targetId, goal: bucket[targetId] || null };
     }
+    case 'setMany': {
+      // まとめて入力: 送られた項目だけを書き換え、ほかの項目（メモなど）は残す。1件でも設定できないものがあれば何も保存しない
+      const items = (Array.isArray(body.items) ? body.items : []).map((x) => ({
+        scope: x && x.scope === 'staff' ? 'staff' : x && x.scope === 'store' ? 'store' : '',
+        targetId: String((x && x.targetId) || ''),
+        values: (x && x.values) || {},
+      }));
+      if (items.length === 0) return { error: '保存する目標がありません' };
+      if (items.length > SET_MANY_MAX) return { error: `一度に保存できるのは ${SET_MANY_MAX}件までです` };
+      if (items.some((x) => !x.scope || !x.targetId)) return { error: 'scope と targetId が必要です' };
+      const canEdit = await editRights(staffCtx, items.filter((x) => x.scope === 'staff').map((x) => x.targetId));
+      if (items.some((x) => !canEdit(x.scope, x.targetId))) return { error: '設定する権限のない目標が含まれています' };
+      const doc = await readGoals(period, month);
+      const now = new Date().toISOString();
+      for (const { scope, targetId, values } of items) {
+        const bucket = scope === 'store' ? doc.stores : doc.staff;
+        const goal = sanitizeGoal({ ...(bucket[targetId] || {}), ...values });
+        if (Object.keys(goal).length === 0) delete bucket[targetId];
+        else bucket[targetId] = { ...goal, updatedAt: now, updatedBy: operator };
+      }
+      doc.updatedAt = now;
+      doc.updatedBy = operator;
+      await writeGoals(period, month, doc);
+      return { success: true, saved: items.length };
+    }
     case 'copyFrom': {
       // 前月（前の期）などの目標を、まだ設定されていない対象にだけコピーする
       const fromMonth = String(body.fromMonth || '');
       const fromErr = periodError(period, fromMonth, 'fromMonth');
       if (fromErr) return { error: fromErr };
       const src = await filterForViewer(await readGoals(period, fromMonth), staffCtx);
+      const canEdit = await editRights(staffCtx, Object.keys(src.staff));
       const doc = await readGoals(period, month);
       let copied = 0;
       for (const [scope, bucketKey] of [['store', 'stores'], ['staff', 'staff']]) {
         for (const [id, goal] of Object.entries(src[bucketKey])) {
           if (doc[bucketKey][id]) continue;
-          if (!(await canEdit(staffCtx, scope, id))) continue;
+          if (!canEdit(scope, id)) continue;
           doc[bucketKey][id] = { ...sanitizeGoal(goal), updatedAt: new Date().toISOString(), updatedBy: operator };
           copied += 1;
         }

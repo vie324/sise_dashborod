@@ -1,5 +1,5 @@
 // ============================================================
-// 新規台帳の「契約できなかった理由」（画面のタブと、未契約の理由の一覧の集計で使う）
+// 新規台帳の「契約できなかった理由」（画面のタブと、未契約の理由の一覧の集計で使う）と、未記録の人数
 // ------------------------------------------------------------
 // 記録は理由のタブ（reasons: 下の選択肢）とメモ（reason: 自由に書く）を持つ。
 // 前の形の記録（タブを押すと理由の文に「・」でつないで足していた）は、文の中のタブを拾って同じように扱う。
@@ -56,4 +56,16 @@ export function reasonPartsOf(record) {
   if (!record || record.outcome !== 'lost') return { tags: [], memo: '' };
   if (Array.isArray(record.reasons)) return { tags: cleanReasonTags(record.reasons), memo: String(record.reason || '') };
   return splitReasonText(record.reason);
+}
+
+/**
+ * まだ記録していない新規の人数（月ごと）。どちらの月も 1件も記録していない店舗は、使っていないものとして数えない
+ * @param {Array<{ month:string, stores:Array<{ storeId:string, total:number, unrecorded:number }> }>} months
+ */
+export function unrecordedLeads(months) {
+  const using = new Set(months.flatMap((m) => m.stores.filter((s) => s.total > s.unrecorded).map((s) => s.storeId)));
+  return months.map((m) => {
+    const stores = m.stores.filter((s) => using.has(s.storeId) && s.unrecorded > 0).map((s) => ({ storeId: s.storeId, count: s.unrecorded }));
+    return { month: m.month, stores, count: stores.reduce((a, s) => a + s.count, 0) };
+  });
 }

@@ -32,6 +32,9 @@ const DEFAULTS = {
   daily_close: () => ({ locked: false, notes: '' }),
 };
 
+// Supabase は 1回の取得で返す行数に上限があり、超えた分は何も言わずに落ちる（既定 1000行）
+const MAX_ROWS = 1000;
+
 // 外部キー（存在しない店舗を参照したら 23503）
 const FK = {
   staff_stores: [['store_id', 'stores', 'id'], ['staff_id', 'staff', 'id']],
@@ -152,6 +155,7 @@ export function createMockClient(file) {
         }
         if (this.from != null) rows = rows.slice(this.from, this.to + 1);
         if (this.lim != null) rows = rows.slice(0, this.lim);
+        rows = rows.slice(0, MAX_ROWS);
         rows = this.project(rows);
         if (this.mode === 'single') return rows.length === 1 ? { data: rows[0], error: null } : { data: null, error: { message: 'JSON object requested, multiple (or no) rows returned', code: 'PGRST116' } };
         if (this.mode === 'maybe') return { data: rows[0] || null, error: null };

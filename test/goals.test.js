@@ -113,3 +113,58 @@ test('推移に顧客数が入る（来店頻度の計算用）', async () => {
   const t = await buildTrend(null, { months: 3, endMonth: '2026-09', storeId: 'store-1' });
   assert.ok(t.months.every((m) => m.customerCount > m.newCount));
 });
+
+test('まとめて入力: 送った項目だけを書き換え、ほかの項目・ほかの人の目標は残す', async () => {
+  const M = '2027-06';
+  await goalsPost({ action: 'set', month: M, scope: 'staff', targetId: 'st-sato', values: { consumedSales: 800000, treatmentCount: 100, memo: 'メモは残す' } }, null);
+  await goalsPost({ action: 'set', month: M, scope: 'staff', targetId: 'st-tanaka', values: { consumedSales: 500000 } }, null);
+  const r = await goalsPost({ action: 'setMany', month: M, operator: '管理者', items: [
+    { scope: 'staff', targetId: 'st-sato', values: { consumedSales: '900,000', depositSales: 950000 } },
+    { scope: 'staff', targetId: 'st-suzuki', values: { consumedSales: 700000 } },
+    { scope: 'store', targetId: 'store-1', values: { consumedSales: 3000000 } },
+  ] }, null);
+  assert.deepEqual([r.success, r.saved], [true, 3]);
+  const g = await goalsGet({ month: M }, null);
+  const sato = g.staff['st-sato'];
+  assert.deepEqual([sato.consumedSales, sato.depositSales, sato.treatmentCount, sato.memo], [900000, 950000, 100, 'メモは残す']);
+  assert.equal(g.staff['st-suzuki'].consumedSales, 700000);
+  assert.equal(g.staff['st-tanaka'].consumedSales, 500000);
+  assert.equal(g.stores['store-1'].consumedSales, 3000000);
+  // 空にした項目は消え、すべて空なら「未設定」に戻る
+  await goalsPost({ action: 'setMany', month: M, items: [
+    { scope: 'staff', targetId: 'st-sato', values: { depositSales: '' } },
+    { scope: 'staff', targetId: 'st-suzuki', values: { consumedSales: '' } },
+  ] }, null);
+  const g2 = await goalsGet({ month: M }, null);
+  assert.equal('depositSales' in g2.staff['st-sato'], false);
+  assert.equal(g2.staff['st-sato'].consumedSales, 900000);
+  assert.equal(g2.staff['st-suzuki'], undefined);
+});
+
+test('まとめて入力: 1件でも設定する権限が無ければ何も保存しない。スタッフは自分だけ・店長は自分の店舗だけ', async () => {
+  const M = '2027-07';
+  const item = (scope, targetId, consumedSales = 1000) => ({ scope, targetId, values: { consumedSales } });
+  const save = (items, staffCtx) => goalsPost({ action: 'setMany', month: M, items }, staffCtx);
+  // 駅前店の田中は、中央店の店長には設定できない → 一緒に送った分も保存しない
+  assert.match((await save([item('store', 'store-1'), item('staff', 'st-tanaka')], TAKAHASHI)).error, /権限/);
+  assert.match((await save([item('store', 'store-2')], TAKAHASHI)).error, /権限/);
+  assert.match((await save([item('staff', 'st-sato'), item('staff', 'st-suzuki')], SATO)).error, /権限/);
+  assert.match((await save([item('store', 'store-1')], SATO)).error, /権限/);
+  const empty = await goalsGet({ month: M }, null);
+  assert.deepEqual([empty.stores, empty.staff], [{}, {}]);
+  assert.equal((await save([item('store', 'store-1'), item('staff', 'st-sato'), item('staff', 'st-suzuki')], TAKAHASHI)).saved, 3);
+  assert.equal((await save([item('staff', 'st-sato', 2000)], SATO)).saved, 1);
+  assert.equal((await save([item('store', 'store-2'), item('staff', 'st-tanaka')], OWNER)).saved, 2);
+  assert.equal((await goalsGet({ month: M }, null)).staff['st-sato'].consumedSales, 2000);
+});
+
+test('まとめて入力: 入力の間違い・件数の上限', async () => {
+  const save = (items) => goalsPost({ action: 'setMany', month: '2027-08', items }, null);
+  assert.match((await save([])).error, /ありません/);
+  assert.match((await save(null)).error, /ありません/);
+  assert.match((await save([{ scope: 'shop', targetId: 'store-1' }])).error, /必要/);
+  assert.match((await save([{ scope: 'store' }])).error, /必要/);
+  assert.match((await save(Array.from({ length: 301 }, (_, i) => ({ scope: 'staff', targetId: `s${i}`, values: { consumedSales: 1 } })))).error, /300件/);
+  assert.match((await goalsPost({ action: 'setMany', period: 'quarter', month: '2027-08', items: [{ scope: 'store', targetId: 'store-1', values: { consumedSales: 1 } }] }, null)).error, /./);
+  assert.deepEqual((await goalsGet({ month: '2027-08' }, null)).staff, {});
+});

@@ -1,4 +1,4 @@
-import { supabase } from '../_lib/supabase.js';
+import { supabase, selectAll } from '../_lib/supabase.js';
 import { cors } from '../_lib/cors.js';
 import {
   extractStaffContext,
@@ -214,7 +214,7 @@ async function dashConfigGet(params) {
     if (error) throw error;
     return { key: params.key, value: data ? data.value : null };
   }
-  const { data, error } = await supabase.from('dash_config').select('*');
+  const { data, error } = await selectAll(() => supabase.from('dash_config').select('*').order('key'));
   if (error) throw error;
   const config = {};
   for (const row of data || []) if (!isReservedKey(row.key)) config[row.key] = row.value;
@@ -260,7 +260,7 @@ async function dashConfigPost(body, staffCtx) {
 //           'verifyPassword' { password }              → スタッフURLのパスワード照合
 //
 // GET /api/db?table=auth
-//   → { requiresAuth: bool, authenticated: bool, username? }
+//   → { requiresAuth: bool, authenticated: bool, username?, remember: bool }
 //   「ログインしたままにする」のログインは、ここで（発行から 1日たっていれば）発行し直して延ばす
 //   スタッフURL（X-Staff-Token）のとき → { staff: { id, name, role, storeIds } }（今の DB の権限）
 //   画面はトークンの中身ではなくこの値で出し分けるので、ロールを変えても URL の再発行は不要
@@ -294,6 +294,8 @@ function sessionState(adminSession) {
     requiresAuth: !!REQUIRE_ADMIN_AUTH,
     authenticated: !!(adminSession && adminSession.authenticated),
     username: adminSession && adminSession.authenticated ? adminSession.username : undefined,
+    // 「ログインしたままにする」端末か（画面は、これが false の共用の端末には数字を残さない）
+    remember: !!(adminSession && adminSession.authenticated && adminSession.remember),
   };
 }
 

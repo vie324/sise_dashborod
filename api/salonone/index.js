@@ -19,6 +19,7 @@
 // POST /api/salonone?action=crossDelete { id, month }      削除（店長以上）
 // GET /api/salonone?action=leads&month=YYYY-MM&storeId=   新規台帳（その月の新規のお客様と、契約できたかの記録）
 // POST /api/salonone?action=saveLead { month, storeId, rid, outcome, plan, reasons, reason, menu }  新規台帳の記録（outcome が空なら消す）
+// POST /api/salonone?action=saveLeads { month, storeId, items: [{ rid, outcome, plan, reasons, reason, menu }], onlyNew? }  まとめて記録（onlyNew: 記録がある人は変えない）
 // GET /api/salonone?action=leadReasons&month=YYYY-MM&months=1|3|6|12&storeId=  未契約の理由の一覧（記録だけから。SalonOne は呼ばない）
 //
 // SalonOne の APIキーはサーバーの環境変数にだけ置き、ブラウザへは返さない。
@@ -31,7 +32,7 @@ import {
   buildSummary, buildTrend, buildMaster, dailyCashSales, closePeriod, reopenPeriod, snapshotConsumption, buildPlanUnits, AccessError,
 } from '../_lib/salonone/summary.js';
 import { buildVisits } from '../_lib/salonone/visits.js';
-import { buildLeads, saveLead, buildLeadReasons } from '../_lib/salonone/leads.js';
+import { buildLeads, saveLead, saveLeads, buildLeadReasons } from '../_lib/salonone/leads.js';
 import { listCrossStore, crossStoreCandidates, addCrossStore, deleteCrossStore } from '../_lib/salonone/cross-handlers.js';
 import { salonOneConfig, probe, apiKeyHint } from '../_lib/salonone/client.js';
 import { clearSalonOneCache, snapshotRetention, loadAppContext, planPatterns } from '../_lib/salonone/provider.js';
@@ -200,6 +201,12 @@ export default async function handler(req, res) {
         const body = bodyOf(req);
         const operator = String((staffCtx && staffCtx.name) || body.operator || '管理者');
         return res.json(await saveLead(staffCtx, body, operator));
+      }
+      case 'saveLeads': {
+        if (req.method !== 'POST') return res.status(405).json({ error: 'POST で呼び出してください' });
+        const body = bodyOf(req);
+        const operator = String((staffCtx && staffCtx.name) || body.operator || '管理者');
+        return res.json(await saveLeads(staffCtx, body, operator));
       }
       case 'master':
         return res.json(await buildMaster(staffCtx, { refresh }));
