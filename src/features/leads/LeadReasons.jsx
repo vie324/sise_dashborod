@@ -1,32 +1,25 @@
 // ============================================================
 // 新規台帳 > 未契約の理由
 // ------------------------------------------------------------
-// 「契約できなかった」と記録した新規のお客様の一覧と、理由ごとの人数（1・3・6ヶ月）。
+// 「契約できなかった」と記録した新規のお客様の一覧と、理由ごとの人数（1・3・6・12ヶ月）。
 // 記録だけから作る（api/_lib/salonone/leads.js の buildLeadReasons。SalonOne は呼ばない）。
-// 理由を押すと、その理由の人だけに絞り込む
+// 理由を押すと、その理由の人だけに絞り込む。担当・メモの言葉でも絞り込める
 // ============================================================
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useApp } from '../../app/state.jsx';
+import { useQueryState } from '../../app/router.js';
 import { useLeadReasons } from '../../lib/hooks.js';
-import { Card, Badge, Segmented, EmptyState, Skeleton, Banner, cx } from '../../ui/primitives.jsx';
+import { Card, Badge, Button, Segmented, Select, EmptyState, Skeleton, Banner, cx } from '../../ui/primitives.jsx';
+import { SearchInput } from '../../ui/table.jsx';
 import Icon from '../../ui/Icon.jsx';
 import { num, dateJa, dateTimeJa } from '../../lib/format.js';
+import { matchesText, searchTerms } from '../../lib/search.js';
 import { ScopeBar } from '../shared/ScopeBar.jsx';
 import { formatMonthJa } from '../../../shared/dates.js';
+import { ReasonTags, facets } from './parts.jsx';
 
-const SPANS = [{ value: 1, label: '1ヶ月' }, { value: 3, label: '3ヶ月' }, { value: 6, label: '6ヶ月' }];
-
-/** 理由のタブ（記録・一覧で共通） */
-export function ReasonTags({ tags, className = '' }) {
-  if (!tags || !tags.length) return null;
-  return (
-    <span className={cx('flex flex-wrap gap-1', className)}>
-      {tags.map((t) => (
-        <span key={t} className="rounded-full bg-[#fbe9e9] px-2 py-0.5 text-[11px] font-semibold text-[#9b2525] dark:bg-[#d03b3b]/18 dark:text-[#f3a3a3]">{t}</span>
-      ))}
-    </span>
-  );
-}
+const SPANS = ['1', '3', '6', '12'].map((value) => ({ value, label: `${value}ヶ月` }));
+const PAGE = 30; // 一度に出す人数（続きは「さらに表示」）
 
 const pct = (part, whole) => (whole > 0 ? Math.round((part / whole) * 100) : 0);
 
@@ -102,11 +95,21 @@ function ReasonRow({ row, showStore }) {
 
 export default function LeadReasons({ month, storeId }) {
   const { stores } = useApp();
-  const [months, setMonths] = useState(1);
+  const [months, setMonths] = useQueryState('span', '1', { values: SPANS.map((s) => s.value) });
   const [picked, setPicked] = useState('');
-  const res = useLeadReasons(month, storeId, months);
+  const [staff, setStaff] = useState('');
+  const [query, setQuery] = useState('');
+  const [limit, setLimit] = useState(PAGE);
+  const res = useLeadReasons(month, storeId, Number(months));
   const data = res.shown;
-  const rows = useMemo(() => (data ? data.rows.filter((r) => !picked || r.reasons.includes(picked)) : []), [data, picked]);
+  useEffect(() => { setPicked(''); setStaff(''); }, [month, storeId, months]);
+  useEffect(() => { setLimit(PAGE); }, [month, storeId, months, picked, staff, query]);
+  const staffs = useMemo(() => (data ? facets(data.rows, (r) => r.staffName) : []), [data]);
+  const rows = useMemo(() => {
+    const terms = searchTerms(query);
+    return data ? data.rows.filter((r) => (!picked || r.reasons.includes(picked)) && (!staff || r.staffName === staff)
+      && matchesText(terms, [r.reason, r.reasons.join(' '), r.staffName, r.sourceName, r.menus.join(' '), r.customerNumber, r.storeName, r.shopName])) : [];
+  }, [data, picked, staff, query]);
   const showStore = !!data && data.storeIds.length > 1;
   const range = rangeLabel(data ? data.monthList : [month]);
 
@@ -115,13 +118,13 @@ export default function LeadReasons({ month, storeId }) {
       <ScopeBar data={null} className="!mb-2" />
       <div className="mb-3 flex flex-wrap items-center gap-2">
         <span className="text-xs font-semibold text-ink-2">期間</span>
-        <Segmented size="sm" value={months} onChange={(v) => { setMonths(v); setPicked(''); }} options={SPANS} ariaLabel="期間" />
-        <span className="text-xs text-muted">選んだ月までの {months}ヶ月</span>
+        <Segmented size="sm" value={months} onChange={setMonths} options={SPANS} ariaLabel="期間" />
+        <span className="text-xs text-muted">{rangeLabel(data ? data.monthList : [month])}</span>
       </div>
       {res.error && !data ? <Banner tone="bad" title="未契約の理由を読み込めませんでした" className="mb-4">{res.error.message}</Banner> : null}
       {data && data.warnings.length ? <Banner tone="warn" className="mb-4">{data.warnings.map((w) => w.message).join(' / ')}</Banner> : null}
       {!data ? <Skeleton className="h-[420px] rounded-2xl" /> : (
-        <div className={cx('space-y-4 transition-opacity', res.stale || res.loading ? 'opacity-60' : '')}>
+        <div className={cx('space-y-4 transition-opacity', res.stale ? 'opacity-60' : '')}>
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
             <Card className="p-3.5">
               <div className="flex items-center gap-1.5 text-xs font-semibold text-ink-2"><Icon name="circle-x" size={14} className="text-muted" />未契約</div>
@@ -153,16 +156,28 @@ export default function LeadReasons({ month, storeId }) {
               </button>
             ) : null}
           </div>
+          {data.rows.length > 6 ? (
+            <div className="flex gap-2">
+              <SearchInput value={query} onChange={setQuery} placeholder="メモ・メニュー・番号" label="未契約のお客様を絞り込み" className="flex-1" />
+              <Select value={staff} onChange={(e) => setStaff(e.target.value)} aria-label="担当で絞り込み" className={cx('h-9 w-36 shrink-0 !py-0 !text-[13px] sm:w-44', staff ? '!border-brand-500 font-semibold' : '')}>
+                <option value="">担当: すべて</option>
+                {staffs.map((x) => <option key={x.value} value={x.value}>{x.value}（{x.count}）</option>)}
+              </Select>
+            </div>
+          ) : null}
           {rows.length === 0 ? (
             <Card>
-              <EmptyState icon="clipboard-list" title={data.rows.length ? 'この理由の人はいません' : 'この期間に「契約できなかった」の記録はありません'}
+              <EmptyState icon="clipboard-list" title={data.rows.length ? '当てはまる人はいません' : 'この期間に「契約できなかった」の記録はありません'}
                 message={data.rows.length ? null : '「お客様」のタブで、契約できなかった方の理由を記録すると、ここに並びます'} />
             </Card>
           ) : (
             <ul className="grid gap-2.5 md:grid-cols-2 xl:grid-cols-3">
-              {rows.map((r) => <ReasonRow key={r.id} row={r} showStore={showStore} />)}
+              {rows.slice(0, limit).map((r) => <ReasonRow key={r.id} row={r} showStore={showStore} />)}
             </ul>
           )}
+          {rows.length > limit ? (
+            <Button className="w-full" icon="chevron-down" onClick={() => setLimit((n) => n + PAGE)}>さらに表示（あと {num(rows.length - limit)}名）</Button>
+          ) : null}
           <p className="flex items-start gap-1.5 text-xs leading-relaxed text-muted">
             <Icon name="info" size={13} className="mt-0.5 shrink-0" />
             新規台帳に「契約できなかった」と記録したお客様の一覧です（{stores.length > 1 && !showStore ? '選んだ店舗' : '見られる店舗'}・{range}）。
