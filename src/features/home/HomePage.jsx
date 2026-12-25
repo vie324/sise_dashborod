@@ -2,17 +2,20 @@ import { useMemo, useState } from 'react';
 import { useApp } from '../../app/state.jsx';
 import { useSummary, useGoals, useTrend } from '../../lib/hooks.js';
 import { currentAccess, currentRole, isManagerOrAbove } from '../../lib/access.js';
-import { Card, Modal, PageHeader, Skeleton, EmptyState, Badge, cx } from '../../ui/primitives.jsx';
+import { matchesText, searchTerms } from '../../lib/search.js';
+import { Card, PageHeader, Skeleton, EmptyState, Badge, cx } from '../../ui/primitives.jsx';
+import { SearchInput, ShowAll, SortSelect, SortTh, useSort } from '../../ui/table.jsx';
 import { StatTile, StatusPill, Meter } from '../../ui/stats.jsx';
 import { CumulativeChart, ChartTable } from '../../ui/charts.jsx';
 import Icon from '../../ui/Icon.jsx';
 import { yen, yenShort, num, pct, changeRate } from '../../lib/format.js';
 import { forecastMonthEnd } from '../../../shared/metrics.js';
-import { dayOfMonth, formatMonthJa } from '../../../shared/dates.js';
+import { addDays, dayOfMonth, formatMonthJa, monthOf } from '../../../shared/dates.js';
 import { ScopeBar, DataWarnings } from '../shared/ScopeBar.jsx';
-import StaffDetail from '../incentives/StaffDetail.jsx';
-import { ChartLegend, itemStatus, retentionSourceText, salesGoal } from '../incentives/parts.jsx';
+import StaffModal from '../incentives/StaffModal.jsx';
+import { ChartLegend, itemStatus, retentionSourceText } from '../incentives/parts.jsx';
 import MyHome from './MyHome.jsx';
+import TodayCard from './TodayCard.jsx';
 import SpecialGoalStrip from '../goals/SpecialGoalStrip.jsx';
 import MandalaHomeStrip from '../mandala/HomeStrip.jsx';
 import StoreParts from '../shared/StoreParts.jsx';
@@ -47,8 +50,8 @@ function StoreKpis({ summary, storeGoal }) {
   const prevTotal = s.prev ? s.prev.consumedSales : null;
   const ret = s.retention || {};
   const unit = s.treatmentCount > 0 ? s.consumedSales / s.treatmentCount : null;
-  // 新規数のタイルから売上分析の「新規の内訳と媒体別の契約率」を開く（売上分析を見られる人だけ）
-  const canOpenSales = isManagerOrAbove();
+  // どのタイルからも、売上分析の該当する所を開ける（売上分析を見られる人だけ）
+  const openSales = (query) => (isManagerOrAbove() ? () => navigate(`/sales?${query}`) : undefined);
   return (
     <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
       <StatTile
@@ -58,6 +61,8 @@ function StoreKpis({ summary, storeGoal }) {
         delta={changeRate(isCurrent ? forecast : s.consumedSales, prevTotal)}
         deltaSuffix={isCurrent ? '前月比(予測)' : '前月比'}
         sub={isCurrent ? `予測 ${yenShort(forecast)}` : null}
+        onClick={openSales('focus=trend&metric=consumedSales')}
+        openLabel="施術消化売上の推移を開く"
       >
         {storeGoal ? (
           <div className="mt-3">
@@ -65,7 +70,7 @@ function StoreKpis({ summary, storeGoal }) {
             <div className="mt-1 text-[11px] text-muted">目標 {yenShort(storeGoal)} の <span className="font-semibold text-ink-2">{pct((s.consumedSales / storeGoal) * 100, 0)}</span></div>
           </div>
         ) : (
-          <button type="button" onClick={() => navigate('/goals')} className="mt-3 inline-flex items-center gap-1 text-[11px] font-semibold text-brand-700 hover:underline dark:text-brand-300">
+          <button type="button" onClick={() => navigate('/goals')} className="relative mt-3 inline-flex items-center gap-1 self-start py-1 text-[11px] font-semibold text-brand-700 hover:underline dark:text-brand-300">
             <Icon name="target" size={12} />目標を設定
           </button>
         )}
@@ -73,31 +78,63 @@ function StoreKpis({ summary, storeGoal }) {
       <StatTile label="施術数" icon="hand-heart" value={`${num(s.treatmentCount)}回`}
         delta={changeRate(isCurrent ? forecastMonthEnd(s.treatmentCount, p.elapsed, p.total) : s.treatmentCount, s.prev ? s.prev.treatmentCount : null)}
         deltaSuffix={isCurrent ? '前月比(予測)' : '前月比'}
-        sub={unit ? `1回あたり ${yen(unit)}` : null} />
+        sub={unit ? `1回あたり ${yen(unit)}` : null}
+        onClick={openSales('focus=trend&metric=treatmentCount')} openLabel="施術数の推移を開く" />
       <StatTile label="新規数" icon="user-plus" value={`${num(s.newCount)}名`}
-        sub={[
-          s.purchaseCount != null ? `契約 ${num(s.purchaseCount)}件${s.newCount ? `（${pct((s.purchaseCount / s.newCount) * 100, 0)}）` : ''}` : null,
-          `3経路 ${num(s.contract3ch.visits)}名`,
-        ].filter(Boolean).join('・')}
-        onClick={canOpenSales ? () => navigate('/sales?focus=new') : undefined}>
+        sub={(
+          <>
+            {s.purchaseCount != null ? <span className="whitespace-nowrap">契約 {num(s.purchaseCount)}件{s.newCount ? `（${pct((s.purchaseCount / s.newCount) * 100, 0)}）` : ''}</span> : null}{' '}
+            <span className="whitespace-nowrap">3経路 {num(s.contract3ch.visits)}名</span>
+          </>
+        )}
+        onClick={openSales('focus=new')} openLabel="新規の内訳と媒体別の契約率を開く">
         {summary.upcomingNew ? (
           <span className="mt-1 text-[11px] leading-snug text-ink-2">
             これからの予約 <span className="whitespace-nowrap font-semibold text-ink num">{num(summary.upcomingNew.total)}件</span>
             <span className="whitespace-nowrap text-muted">（3経路 {num(summary.upcomingNew.threeChannels)}件）</span>
           </span>
         ) : null}
-        {canOpenSales ? (
-          <span className="mt-auto inline-flex items-center gap-0.5 pt-2 text-[11px] font-semibold text-brand-700 dark:text-brand-300">
-            媒体別の内訳と契約率<Icon name="chevron-right" size={12} />
-          </span>
-        ) : null}
       </StatTile>
       <StatTile label="会員数（サブスク）" icon="id-card" value={ret.memberCount != null ? `${num(ret.memberCount)}名` : '—'}
-        sub={[
-          `退会率 ${pct(ret.churnRatePct)}`,
-          ret.avgTenureMonths != null ? `平均継続 ${num(ret.avgTenureMonths, 1)}ヶ月` : null,
-        ].filter(Boolean).join('・')} />
+        sub={(
+          <>
+            <span className="whitespace-nowrap">退会率 {pct(ret.churnRatePct)}</span>{' '}
+            {ret.avgTenureMonths != null ? <span className="whitespace-nowrap">平均継続 {num(ret.avgTenureMonths, 1)}ヶ月</span> : null}
+          </>
+        )}
+        onClick={openSales('focus=trend&metric=memberCount')} openLabel="会員数の推移を開く" />
     </div>
+  );
+}
+
+/** 今日・昨日の実績と、目標に届くための 1日の金額（今月を見ている時だけ） */
+function RecentDays({ summary, storeGoal }) {
+  const s = summary.store;
+  const p = summary.progress;
+  if (summary.month !== monthOf(summary.asOf)) return null;
+  const by = new Map(s.daily.map((d) => [d.date, d]));
+  const yesterday = addDays(summary.asOf, -1);
+  // 営業した日（施術があった日）の平均。今日はまだ途中なので入れない
+  const past = s.daily.filter((d) => d.date < summary.asOf && d.treatmentCount > 0);
+  const average = past.length ? past.reduce((a, d) => a + d.consumedSales, 0) / past.length : null;
+  const gap = storeGoal ? storeGoal - s.consumedSales : null;
+  const day = (d) => ({ value: yen(d ? d.consumedSales : 0), sub: `施術 ${num(d ? d.treatmentCount : 0)}回` });
+  const cells = [
+    { label: '今日ここまで', ...day(by.get(summary.asOf)) },
+    monthOf(yesterday) === summary.month ? { label: '昨日', ...day(by.get(yesterday)) } : null,
+    average != null ? { label: '1日の平均', value: yen(average), sub: `営業した ${past.length}日` } : null,
+    gap != null ? { label: '目標まで', value: gap > 0 ? `あと ${yenShort(gap)}` : '達成', sub: gap > 0 ? `残り${p.remaining}日・1日 ${yenShort(gap / Math.max(1, p.remaining))}` : `目標 ${yenShort(storeGoal)}`, good: gap <= 0 } : null,
+  ].filter(Boolean);
+  return (
+    <dl className={cx('mb-4 grid gap-2', cells.length === 4 ? 'grid-cols-2 sm:grid-cols-4' : cells.length === 3 ? 'grid-cols-3' : 'grid-cols-2')}>
+      {cells.map((c) => (
+        <div key={c.label} className="min-w-0 rounded-xl bg-surface-2 px-3 py-2">
+          <dt className="truncate text-[11px] font-semibold text-muted">{c.label}</dt>
+          <dd className={cx('truncate text-[14px] font-bold num sm:text-[15px]', c.good ? 'text-[var(--text-good)]' : 'text-ink')}>{c.value}</dd>
+          <dd className="truncate text-[11px] text-ink-2 num">{c.sub}</dd>
+        </div>
+      ))}
+    </dl>
   );
 }
 
@@ -111,6 +148,7 @@ function StoreTrendCard({ summary, storeGoal }) {
   const rows = s.daily.map((d) => { acc += d.consumedSales; return { date: d.date, day: d.consumedSales, cum: acc, n: d.treatmentCount }; });
   return (
     <Card title="施術消化売上の推移" icon="chart-line" subtitle={`${formatMonthJa(summary.month)}・日ごとの累計`} className="lg:col-span-2">
+      <RecentDays summary={summary} storeGoal={storeGoal} />
       <CumulativeChart days={p.total} elapsed={p.elapsed || p.total} daily={daily} target={storeGoal || undefined} forecast={forecast || undefined}
         format={yenShort} height={240} ariaLabel="店舗の施術消化売上の累計推移" />
       <ChartLegend items={[
@@ -153,7 +191,7 @@ function RankChip({ item }) {
  * チームの状況: 見込み合計・ランクの分布・「あと少し」のスタッフ。
  * 店長・マネージャーが声をかける相手が一目で分かるようにする。
  */
-function TeamStatusCard({ summary, onOpen }) {
+function TeamStatusCard({ summary, onOpen, onShowClose }) {
   const rows = summary.staff;
   // 店舗ごとの設定で段階の数が違うスタッフがいれば、いちばん多い段階の数で並べる
   const tiers = rows.reduce((longest, r) => {
@@ -165,10 +203,10 @@ function TeamStatusCard({ summary, onOpen }) {
   // 確定済みの支給期間は確定の記録の合計（表示中の店舗のスタッフ）
   const totalPeriod = summary.close ? summary.close.total : rows.reduce((a, r) => a + r.period.total, 0);
   const dist = [-1, ...tiers.map((_, i) => i)].map((ti) => ({ ti, count: rows.filter((r) => r.incentive.items[0].tierIndex === ti).length }));
-  const close = rows
+  const near = rows
     .filter((r) => r.incentive.items[0].nextTier && r.incentive.items[0].nextTier.sessions <= 5)
-    .sort((a, b) => a.incentive.items[0].nextTier.gap - b.incentive.items[0].nextTier.gap)
-    .slice(0, 3);
+    .sort((a, b) => a.incentive.items[0].nextTier.gap - b.incentive.items[0].nextTier.gap);
+  const close = near.slice(0, 3);
   const single = summary.stores.length === 1 ? summary.stores[0] : null;
   return (
     <Card title="チームの状況" icon="users-round" subtitle={summary.period.preview ? '制度開始前の試算' : `支給期間 ${summary.period.label}`}
@@ -188,9 +226,9 @@ function TeamStatusCard({ summary, onOpen }) {
         <div className="mb-1.5 text-xs font-semibold text-ink-2">{mixedSales ? '売上' : '施術消化売上'}のランク分布</div>
         <div className={cx('grid gap-1', dist.length === 6 ? 'grid-cols-6' : dist.length <= 4 ? 'grid-cols-4' : dist.length === 5 ? 'grid-cols-5' : 'grid-cols-6')}>
           {dist.map((d) => (
-            <div key={d.ti} className={cx('rounded-lg px-1 py-1.5 text-center', d.count > 0 ? (d.ti >= 0 ? 'bg-gold-50 dark:bg-gold-500/15' : 'bg-surface-3') : 'bg-surface-2')}>
+            <div key={d.ti} className={cx('rounded-lg py-1.5 text-center', d.count > 0 ? (d.ti >= 0 ? 'bg-gold-50 dark:bg-gold-500/15' : 'bg-surface-3') : 'bg-surface-2')}>
               <div className={cx('text-[15px] font-bold leading-tight num', d.count > 0 ? 'text-ink' : 'text-muted')}>{d.count}</div>
-              <div className="text-[10px] leading-tight text-muted">{d.ti >= 0 ? `ランク${d.ti + 1}` : 'ランク外'}</div>
+              <div className="whitespace-nowrap text-[10px] leading-tight tracking-tighter text-muted">{d.ti >= 0 ? `ランク${d.ti + 1}` : 'ランク外'}</div>
             </div>
           ))}
         </div>
@@ -208,7 +246,7 @@ function TeamStatusCard({ summary, onOpen }) {
               const nt = r.incentive.items[0].nextTier;
               return (
                 <li key={r.key}>
-                  <button type="button" onClick={() => onOpen(r)} className="flex w-full items-center justify-between gap-2 rounded-xl border border-line px-3 py-2 text-left hover:bg-surface-2">
+                  <button type="button" onClick={() => onOpen(r.key)} className="flex w-full items-center justify-between gap-2 rounded-xl border border-line px-3 py-2 text-left hover:bg-surface-2">
                     <span className="min-w-0">
                       <span className="block truncate text-[13px] font-semibold text-ink">{r.name}</span>
                       <span className="block text-[11px] text-muted">あと{yen(nt.gap)}・約{nt.sessions}回</span>
@@ -220,6 +258,11 @@ function TeamStatusCard({ summary, onOpen }) {
             })}
           </ul>
         )}
+        {near.length > close.length ? (
+          <button type="button" onClick={onShowClose} className="mt-1.5 inline-flex items-center gap-0.5 py-1 text-xs font-semibold text-brand-700 hover:underline dark:text-brand-300">
+            ほか {near.length - close.length}名を近い順に見る<Icon name="chevron-right" size={13} />
+          </button>
+        ) : null}
       </div>
 
       {single ? (
@@ -249,48 +292,65 @@ function TeamStatusCard({ summary, onOpen }) {
   );
 }
 
-function NextRankCell({ item }) {
-  if (!item.nextTier) return <Badge tone="good" icon="trophy">最上位</Badge>;
-  return (
-    <>
-      <div className="text-ink">{yen(item.nextTier.gap)}</div>
-      <div className="text-[11px] text-muted">約{item.nextTier.sessions}回で {yenShort(item.nextTier.amount)}</div>
-    </>
-  );
+const nextTierOf = (r) => r.incentive.items[0].nextTier;
+const contractOf = (r) => r.incentive.items[2];
+const STAFF_COLUMNS = {
+  sales: { label: '施術消化売上', value: (r) => r.metrics.consumedSales },
+  next: { label: '次のランクまで', value: (r) => (nextTierOf(r) ? nextTierOf(r).gap : null), asc: true },
+  rate: { label: '契約率（3経路）', value: (r) => (contractOf(r).visits > 0 ? contractOf(r).ratePct : null) },
+  total: { label: '今月見込み', value: (r) => r.incentive.total },
+  name: { label: '名前', value: (r) => r.name, asc: true },
+};
+const TOP = 10; // 最初に出す人数
+
+/** スタッフの一覧の並べ替え・絞り込み（ランキングと、内訳のモーダルの前後の人で同じ並びを使う） */
+function useStaffList(summary) {
+  const sort = useSort('home.staff', STAFF_COLUMNS, 'sales');
+  const [query, setQuery] = useState('');
+  const [all, setAll] = useState(false);
+  // 順位は、並べ替えても施術消化売上の順位のまま
+  const rank = useMemo(() => new Map([...summary.staff].sort((a, b) => b.metrics.consumedSales - a.metrics.consumedSales).map((r, i) => [r.key, i])), [summary.staff]);
+  const rows = useMemo(() => {
+    const terms = searchTerms(query);
+    return sort.apply(summary.staff.filter((r) => matchesText(terms, [r.name, r.storeName])));
+  }, [summary.staff, query, sort]);
+  return { sort, query, setQuery, all, setAll, rank, rows, shown: all || query ? rows : rows.slice(0, TOP) };
 }
 
-function StaffRanking({ summary, goals, onOpen }) {
-  const rows = summary.staff;
-  if (rows.length === 0) {
+function StaffRanking({ summary, goals, list, onOpen }) {
+  const { sort, query, setQuery, all, setAll, rank, rows, shown } = list;
+  if (summary.staff.length === 0) {
     return <Card title="スタッフ別" icon="users"><EmptyState compact icon="users" title="この範囲のスタッフ実績はまだありません" /></Card>;
   }
   const goalOf = (r) => (goals && goals.staff && r.staffId && goals.staff[r.staffId] ? goals.staff[r.staffId].consumedSales : null);
+  const many = summary.staff.length > 5;
   return (
-    <Card title="スタッフ別ランキング" icon="trophy" subtitle="施術消化売上の順。選ぶとインセンティブの内訳を表示します" pad={false}>
+    <Card title="スタッフ別ランキング" icon="trophy" subtitle="選ぶとインセンティブの内訳を表示します" pad={false} id="staff-ranking" className="scroll-mt-16"
+      actions={many ? <SearchInput value={query} onChange={setQuery} placeholder="名前・店舗で絞り込み" className="hidden w-56 md:block" /> : null}>
       {/* PC: 表 */}
       <div className="scroll-x hidden md:block">
         <table className="data-table">
           <thead>
             <tr>
               <th className="w-12 text-center">順位</th>
-              <th>スタッフ</th>
-              <th className="text-right">施術消化売上</th>
-              <th className="w-44">次のランクまで</th>
-              <th className="text-right">契約率（3経路）</th>
-              <th className="text-right">今月見込み</th>
+              <SortTh sort={sort} id="name" align="left">スタッフ</SortTh>
+              <SortTh sort={sort} id="sales" />
+              <SortTh sort={sort} id="next" align="left" className="w-44" />
+              <SortTh sort={sort} id="rate" />
+              <SortTh sort={sort} id="total" />
             </tr>
           </thead>
           <tbody>
-            {rows.map((r, i) => {
+            {shown.map((r) => {
               const sales = r.incentive.items[0];
-              const nc = r.incentive.items[2];
+              const nc = contractOf(r);
               const goal = goalOf(r);
               return (
-                <tr key={r.key} className="cursor-pointer hover:bg-surface-2" onClick={() => onOpen(r)}>
-                  <td><div className="flex justify-center"><RankNumber index={i} /></div></td>
+                <tr key={r.key} className="cursor-pointer hover:bg-surface-2" onClick={() => onOpen(r.key)}>
+                  <td><div className="flex justify-center"><RankNumber index={rank.get(r.key)} /></div></td>
                   <td className="whitespace-nowrap">
                     <div className="flex items-center gap-2">
-                      <span className="font-semibold text-ink">{r.name}</span>
+                      <button type="button" onClick={(e) => { e.stopPropagation(); onOpen(r.key); }} className="font-semibold text-ink hover:underline">{r.name}</button>
                       <RankChip item={sales} />
                       {!r.linked ? <Badge tone="warn" icon="link-2-off">未連携</Badge> : null}
                     </div>
@@ -319,62 +379,87 @@ function StaffRanking({ summary, goals, onOpen }) {
         </table>
       </div>
       {/* スマホ: カード */}
-      <ul className="space-y-2 px-4 pb-4 md:hidden">
-        {rows.map((r, i) => {
-          const sales = r.incentive.items[0];
-          return (
-            <li key={r.key}>
-              <button type="button" onClick={() => onOpen(r)} className="flex w-full items-start gap-3 rounded-2xl border border-line p-3 text-left active:bg-surface-2">
-                <RankNumber index={i} />
-                <span className="min-w-0 flex-1">
-                  <span className="flex items-center justify-between gap-2">
-                    <span className="flex min-w-0 items-center gap-1.5">
-                      <span className="truncate text-[14px] font-bold text-ink">{r.name}</span>
-                      <RankChip item={sales} />
+      <div className="px-4 pb-4 md:hidden">
+        {summary.staff.length > 1 ? (
+          <div className="mb-2 flex gap-2">
+            {many ? <SearchInput value={query} onChange={setQuery} placeholder="名前・店舗" label="名前・店舗で絞り込み" className="flex-1" /> : null}
+            <SortSelect sort={sort} className={many ? 'w-[52%] shrink-0' : 'flex-1'} />
+          </div>
+        ) : null}
+        <ul className="space-y-2">
+          {shown.map((r) => {
+            const sales = r.incentive.items[0];
+            const nc = contractOf(r);
+            return (
+              <li key={r.key}>
+                <button type="button" onClick={() => onOpen(r.key)} className="flex w-full items-start gap-3 rounded-2xl border border-line p-3 text-left active:bg-surface-2">
+                  <RankNumber index={rank.get(r.key)} />
+                  <span className="min-w-0 flex-1">
+                    <span className="flex items-center justify-between gap-2">
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        <span className="truncate text-[14px] font-bold text-ink">{r.name}</span>
+                        <RankChip item={sales} />
+                      </span>
+                      <span className="shrink-0 text-[15px] font-bold text-ink num">{yen(r.incentive.total)}</span>
                     </span>
-                    <span className="shrink-0 text-[15px] font-bold text-ink num">{yen(r.incentive.total)}</span>
+                    <span className="mt-0.5 flex items-center justify-between gap-2 text-[11px] text-muted">
+                      <span className="truncate">{r.storeName}{!r.linked ? '・未連携' : ''}</span>
+                      <span className="shrink-0 num">{sort.id === 'rate' && nc.visits > 0 ? `契約率 ${pct(nc.ratePct)}（${nc.contracts}/${nc.visits}名）` : `消化 ${yen(r.metrics.consumedSales)}`}</span>
+                    </span>
+                    <Meter className="mt-2" value={sales.current} max={sales.nextTier ? sales.nextTier.min : sales.current || 1} height={6}
+                      tone={sales.tierIndex >= 0 ? 'gold' : 'brand'} label={`${r.name}さんの次のランクまでの進み具合`} />
+                    <span className="mt-1 block text-[11px] text-ink-2 num">
+                      {sales.nextTier ? `次のランクまで あと${yen(sales.nextTier.gap)}（約${sales.nextTier.sessions}回）` : '最上位ランクに到達'}
+                    </span>
                   </span>
-                  <span className="mt-0.5 flex items-center justify-between gap-2 text-[11px] text-muted">
-                    <span className="truncate">{r.storeName}{!r.linked ? '・未連携' : ''}</span>
-                    <span className="shrink-0 num">消化 {yen(r.metrics.consumedSales)}</span>
-                  </span>
-                  <Meter className="mt-2" value={sales.current} max={sales.nextTier ? sales.nextTier.min : sales.current || 1} height={6}
-                    tone={sales.tierIndex >= 0 ? 'gold' : 'brand'} label={`${r.name}さんの次のランクまでの進み具合`} />
-                  <span className="mt-1 block text-[11px] text-ink-2 num">
-                    {sales.nextTier ? `次のランクまで あと${yen(sales.nextTier.gap)}（約${sales.nextTier.sessions}回）` : '最上位ランクに到達'}
-                  </span>
-                </span>
-              </button>
-            </li>
-          );
-        })}
-      </ul>
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      </div>
+      {rows.length === 0 ? <p className="px-4 pb-6 pt-2 text-center text-[13px] text-muted md:pt-6">「{query}」に当たるスタッフはいません</p> : null}
+      {query ? null : <ShowAll total={rows.length} top={TOP} all={all} onToggle={() => setAll(!all)} />}
     </Card>
   );
 }
 
+const STORE_COLUMNS = {
+  name: { label: '店舗', value: (s) => s.name, asc: true },
+  sales: { label: '施術消化売上', value: (s) => s.consumedSales },
+  treatments: { label: '施術数', value: (s) => s.treatmentCount },
+  visits: { label: '新規（3経路）', value: (s) => s.contract3ch.visits },
+  rate: { label: '契約率', value: (s) => s.contract3ch.ratePct },
+  members: { label: '会員数', value: (s) => (s.retention ? s.retention.memberCount : null) },
+  churn: { label: '退会率', value: (s) => (s.retention ? s.retention.churnRatePct : null), asc: true },
+};
+
 function StoresTable({ summary }) {
+  const { openScope } = useApp();
+  const sort = useSort('home.stores', STORE_COLUMNS, 'sales');
   if (summary.stores.length < 2) return null;
+  const rows = sort.apply(summary.stores);
+  const open = (s) => openScope('/', { storeId: String(s.storeId) });
+  const merged = (s) => (s.parts ? <Badge tone="neutral" icon="combine" className="ml-2">合算</Badge> : null);
   return (
-    <Card title="店舗別" icon="store" pad={false}>
+    <Card title="店舗別" icon="store" subtitle="選ぶとその店舗だけの表示に切り替わります" pad={false}>
       <div className="scroll-x hidden md:block">
         <table className="data-table">
           <thead>
             <tr>
-              <th>店舗</th>
-              <th className="text-right">施術消化売上</th>
-              <th className="text-right">施術数</th>
-              <th className="text-right">新規（3経路）</th>
-              <th className="text-right">契約率</th>
-              <th className="text-right">会員数</th>
-              <th className="text-right">退会率</th>
+              <SortTh sort={sort} id="name" align="left" />
+              {['sales', 'treatments', 'visits', 'rate', 'members', 'churn'].map((id) => <SortTh key={id} sort={sort} id={id} />)}
               <th>継続率インセン</th>
+              <th className="w-8"><span className="sr-only">開く</span></th>
             </tr>
           </thead>
           <tbody>
-            {summary.stores.map((s) => (
-              <tr key={s.storeId}>
-                <td className="font-semibold text-ink">{s.name}{s.parts ? <Badge tone="neutral" icon="combine" className="ml-2">合算</Badge> : null}{!s.linked ? <Badge tone="warn" className="ml-2">未連携</Badge> : null}</td>
+            {rows.map((s) => (
+              <tr key={s.storeId} className="cursor-pointer hover:bg-surface-2" onClick={() => open(s)}>
+                <td className="whitespace-nowrap font-semibold text-ink">
+                  <button type="button" onClick={(e) => { e.stopPropagation(); open(s); }} className="hover:underline">{s.name}</button>
+                  {merged(s)}{!s.linked ? <Badge tone="warn" className="ml-2">未連携</Badge> : null}
+                </td>
                 <td className="num-cell">{yen(s.consumedSales)}</td>
                 <td className="num-cell">{num(s.treatmentCount)}</td>
                 <td className="num-cell">{num(s.contract3ch.visits)}</td>
@@ -382,36 +467,50 @@ function StoresTable({ summary }) {
                 <td className="num-cell">{s.retention ? num(s.retention.memberCount) : '—'}</td>
                 <td className="num-cell">{s.retention && s.retention.churnRatePct != null ? pct(s.retention.churnRatePct) : '—'}</td>
                 <td><StatusPill {...itemStatus(s.retentionIncentive)} /></td>
+                <td className="!pl-0"><Icon name="chevron-right" size={15} className="text-muted" /></td>
               </tr>
             ))}
           </tbody>
         </table>
       </div>
-      <ul className="grid gap-2 px-4 pb-4 md:hidden">
-        {summary.stores.map((s) => (
-          <li key={s.storeId} className="rounded-2xl border border-line p-3">
-            <div className="flex items-center justify-between gap-2">
-              <span className="truncate text-[14px] font-bold text-ink">{s.name}{s.parts ? <Badge tone="neutral" icon="combine" className="ml-2">合算</Badge> : null}{!s.linked ? <Badge tone="warn" className="ml-2">未連携</Badge> : null}</span>
-              <StatusPill {...itemStatus(s.retentionIncentive)} />
-            </div>
-            <dl className="mt-2 grid grid-cols-3 gap-2 text-[11px]">
-              <div><dt className="text-muted">消化売上</dt><dd className="font-semibold text-ink num">{yenShort(s.consumedSales)}</dd></div>
-              <div><dt className="text-muted">施術数</dt><dd className="font-semibold text-ink num">{num(s.treatmentCount)}</dd></div>
-              <div><dt className="text-muted">新規（3経路）</dt><dd className="font-semibold text-ink num">{num(s.contract3ch.visits)}</dd></div>
-              <div><dt className="text-muted">契約率</dt><dd className="font-semibold text-ink num">{s.contract3ch.ratePct != null ? pct(s.contract3ch.ratePct) : '—'}</dd></div>
-              <div><dt className="text-muted">会員数</dt><dd className="font-semibold text-ink num">{s.retention ? num(s.retention.memberCount) : '—'}</dd></div>
-              <div><dt className="text-muted">退会率</dt><dd className="font-semibold text-ink num">{s.retention && s.retention.churnRatePct != null ? pct(s.retention.churnRatePct) : '—'}</dd></div>
-            </dl>
-          </li>
-        ))}
-      </ul>
+      <div className="px-4 pb-4 md:hidden">
+        <SortSelect sort={sort} className="mb-2" />
+        <ul className="grid gap-2">
+          {rows.map((s) => (
+            <li key={s.storeId}>
+              <button type="button" onClick={() => open(s)} className="w-full rounded-2xl border border-line p-3 text-left active:bg-surface-2">
+                <span className="flex items-center justify-between gap-2">
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    <span className="truncate text-[14px] font-bold text-ink">{s.name}</span>
+                    {s.parts ? <Badge tone="neutral" icon="combine">合算</Badge> : null}{!s.linked ? <Badge tone="warn">未連携</Badge> : null}
+                  </span>
+                  <span className="flex shrink-0 items-center gap-1 text-[15px] font-bold text-ink num">{yen(s.consumedSales)}<Icon name="chevron-right" size={15} className="text-muted" /></span>
+                </span>
+                <span className="mt-1.5 flex items-center justify-between gap-2">
+                  <span className="flex min-w-0 flex-wrap gap-x-2.5 gap-y-0.5 text-[11px] text-muted num">
+                    {[
+                      ['施術', num(s.treatmentCount)],
+                      ['新規', num(s.contract3ch.visits)],
+                      ['契約率', s.contract3ch.ratePct != null ? pct(s.contract3ch.ratePct, 0) : '—'],
+                      ['会員', s.retention ? num(s.retention.memberCount) : '—'],
+                      ['退会率', s.retention && s.retention.churnRatePct != null ? pct(s.retention.churnRatePct) : '—'],
+                    ].map(([label, value]) => <span key={label} className="whitespace-nowrap">{label} <span className="font-semibold text-ink-2">{value}</span></span>)}
+                  </span>
+                  <StatusPill {...itemStatus(s.retentionIncentive)} className="shrink-0" />
+                </span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      </div>
     </Card>
   );
 }
 
 function StoreHome({ summary, goals }) {
   const { storeId } = useApp();
-  const [open, setOpen] = useState(null);
+  const [open, setOpen] = useState(null); // 内訳を開いているスタッフの key
+  const list = useStaffList(summary);
   const storeGoal = useMemo(() => {
     if (!goals || !goals.stores) return null;
     const ids = storeId === 'all' ? summary.scope.storeIds : [storeId];
@@ -420,11 +519,18 @@ function StoreHome({ summary, goals }) {
     return vals.length && vals.length === ids.length ? vals.reduce((a, b) => a + b, 0) : null;
   }, [goals, storeId, summary.scope.storeIds]);
   const me = summary.me;
+  // 「次のランクまであと少し」の続き: ランキングを近い順にして、そこまで送る
+  const showClose = () => {
+    list.sort.set({ id: 'next', desc: false });
+    list.setQuery('');
+    const el = document.getElementById('staff-ranking');
+    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
 
   return (
     <div className="space-y-4">
       {me ? (
-        <button type="button" onClick={() => setOpen(me)}
+        <button type="button" onClick={() => setOpen(me.key)}
           className="relative flex w-full items-center gap-3 overflow-hidden rounded-[18px] bg-[linear-gradient(140deg,#21633f_0%,#184b33_60%,#0d2f20_100%)] px-4 py-3.5 text-left text-white shadow-card transition-transform active:scale-[0.995]">
           <span className="pointer-events-none absolute -right-10 -top-14 h-36 w-36 rounded-full bg-white/[0.06]" aria-hidden="true" />
           <span className="relative flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-gold-400/20 text-gold-300"><Icon name="award" size={20} /></span>
@@ -446,16 +552,11 @@ function StoreHome({ summary, goals }) {
       <StoreParts parts={summary.store.parts} total={summary.store} storeName={summary.stores.length === 1 ? summary.stores[0].name : ''} />
       <div className="grid gap-4 lg:grid-cols-3">
         <StoreTrendCard summary={summary} storeGoal={storeGoal} />
-        <TeamStatusCard summary={summary} onOpen={setOpen} />
+        <TeamStatusCard summary={summary} onOpen={setOpen} onShowClose={showClose} />
       </div>
-      <StaffRanking summary={summary} goals={goals} onOpen={setOpen} />
       <StoresTable summary={summary} />
-      <Modal open={!!open} onClose={() => setOpen(null)} title={open ? `${open.name} さんのインセンティブ` : ''} size="lg">
-        {open ? (
-          <StaffDetail row={open} summary={summary}
-            goal={salesGoal(goals && goals.staff && open.staffId ? goals.staff[open.staffId] : null, open.incentive.items[0])} />
-        ) : null}
-      </Modal>
+      <StaffRanking summary={summary} goals={goals} list={list} onOpen={setOpen} />
+      <StaffModal summary={summary} rows={list.rows} openKey={open} onChange={setOpen} goals={goals} />
     </div>
   );
 }
@@ -467,18 +568,19 @@ export default function HomePage() {
   const data = summary.shown;
   const isStaff = currentRole() === 'staff';
   // 自己ベストの比較用（スタッフ本人のときだけ。この月の数字を読めてから取る）
-  const trend = useTrend(isStaff && summary.data ? month : null, storeId, 6);
+  const trend = useTrend(isStaff ? month : null, storeId, 6, { enabled: summary.ready });
   const title = currentAccess ? `${greeting()}、${currentAccess.name}さん` : 'ダッシュボード';
 
   return (
     <div>
-      <PageHeader title={title} subtitle={isStaff ? null : 'SalonOne の実績から、店舗とスタッフの売上・インセンティブを表示しています'} />
-      <ScopeBar data={data} />
+      <PageHeader inBar={!currentAccess} title={title} subtitle={isStaff ? null : 'SalonOne の実績から、店舗とスタッフの売上・インセンティブを表示しています'} />
+      <ScopeBar data={data} loading={summary.loading} />
       <DataWarnings data={data} error={summary.error} preview />
+      <TodayCard />
       {/* マンダラ（今週の振り返り・今日の日報）。SalonOne の読み込みを待たずに出す */}
       <MandalaHomeStrip />
       {!data ? <LoadingBlock /> : (
-        <div className={cx('transition-opacity', summary.stale || summary.loading ? 'opacity-60' : '')}>
+        <div className={cx('transition-opacity', summary.stale ? 'opacity-60' : '')}>
           <SpecialGoalStrip summary={data} />
           {isStaff
             ? <MyHome summary={data} goals={goals.shown} trend={trend.shown} stale={summary.stale} />
