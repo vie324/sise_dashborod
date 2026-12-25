@@ -164,7 +164,7 @@ function ReconcileTable({ rows, total, onImport, busy }) {
 const RESULT_LABEL = { imported: '取り込み', updated: '更新', removed: '取り消し' };
 
 /** 取り込み結果をひとことで伝える */
-function announce(r) {
+export function announceImport(r) {
   const list = (r && r.results) || [];
   const changed = list.filter((x) => RESULT_LABEL[x.status]);
   const manual = list.filter((x) => x.status === 'manual');
@@ -266,7 +266,7 @@ function StoreReconcile({ entries, month, storeId, storeName, isDayClosed, onImp
     setBusy(true);
     const r = await onImport(storeId, dates);
     setBusy(false);
-    if (r) announce(r);
+    if (r) announceImport(r);
   };
 
   return (

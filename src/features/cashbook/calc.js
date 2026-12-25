@@ -1,6 +1,7 @@
-import { daysInMonth } from '../../../shared/dates.js';
-import { isManualSalesCash, isSalonOneCashEntry } from '../../../shared/cashbook.js';
-import { EXPENSE_CATEGORIES, INCOME_CATEGORIES } from './constants.js';
+import { addDays, daysInMonth } from '../../../shared/dates.js';
+import { SALES_CATEGORIES, isManualSalesCash, isSalonOneCashEntry } from '../../../shared/cashbook.js';
+import { matchesText, searchTerms } from '../../lib/search.js';
+import { CASH_TYPE_LABEL, EXPENSE_CATEGORIES, INCOME_CATEGORIES, PAYMENT_LABEL, TYPE_LABEL } from './constants.js';
 
 // ============================================================
 // 出納帳の集計（画面から切り離した純粋関数）
@@ -66,6 +67,26 @@ export function cashBalanceByStore(entries) {
 }
 
 export const EMPTY_BALANCE = finishBalance(emptyBalance());
+
+/** その日の終わりの現金残高（過去の日を締める・締めた時の差を見る時の、計算上の残高） */
+export const cashBalanceAt = (entries, date) => cashBalanceOf(entries.filter((e) => e.date && e.date <= date));
+
+/**
+ * 日ごとの終わりの現金残高（通帳の「残高」の欄）
+ * @param {string[]} dates 残高を出す日（順は問わない）
+ * @returns {Map<string, number>}
+ */
+export function balancesByDay(entries, dates) {
+  const cash = entries.filter((e) => isCash(e) && e.date).sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0));
+  const out = new Map();
+  let i = 0;
+  let sum = 0;
+  for (const d of [...dates].sort()) {
+    for (; i < cash.length && cash[i].date <= d; i += 1) sum += cash[i].type === 'income' ? amountOf(cash[i]) : cash[i].type === 'expense' ? -amountOf(cash[i]) : 0;
+    out.set(d, sum);
+  }
+  return out;
+}
 
 /**
  * 月の集計。施術回数は入金の記録だけを数える
@@ -135,6 +156,68 @@ export function groupByDate(entries) {
     }
     return { date, entries: list, income, expense, treatments };
   }).sort((a, b) => String(b.date).localeCompare(String(a.date)));
+}
+
+/**
+ * 一覧の絞り込み。言葉は、カテゴリ・摘要・お客様・記録者・店舗・金額・現金区分のどれかに含まれていればよい
+ * @param {{ query?:string, type?:string, category?:string }} f type は 'all' | 'income' | 'expense'、category は空ですべて
+ */
+export function filterEntries(entries, { query = '', type = 'all', category = '' } = {}, storeName = String) {
+  const terms = searchTerms(query);
+  return entries.filter((e) => (type === 'all' || e.type === type)
+    && (!category || (e.category || 'その他') === category)
+    && matchesText(terms, [
+      e.category, e.description, e.customerName, e.recorder, e.notes, e.amount, storeName(e.store), TYPE_LABEL[e.type],
+      e.paymentMethod === 'CASH' ? CASH_TYPE_LABEL[e.cashType || 'register'] : PAYMENT_LABEL[e.paymentMethod],
+      isSalonOneCashEntry(e) ? 'SalonOne' : '',
+    ]));
+}
+
+/** レジ金チェック・締めで記録した差額か（よく使う記録の候補には出さない） */
+const isCashDiff = (e) => /^レジ金チェック差異|^日次締めの差額/.test(e.description || '');
+
+/**
+ * よく使う記録（家賃・クリーニング代など、同じ内容でくり返し記帳しているもの）。押すだけで記帳欄が埋まるようにする
+ * くり返しの多い順。1回だけのものは、足りない分を新しい順に足す
+ */
+export function frequentEntries(entries, { type, store, today, days = 180, limit = 6 }) {
+  const from = addDays(today, -days);
+  const by = new Map();
+  for (const e of entries) {
+    if (e.type !== type || !e.date || e.date < from || (store && String(e.store) !== String(store))) continue;
+    // お客様ごとの売上・自動で入る記録は、くり返し使うものではない
+    if (isSalonOneCashEntry(e) || isCashDiff(e) || e.customerName || !(amountOf(e) > 0)) continue;
+    const key = [e.category, e.description, e.cashType || 'register'].join('|');
+    const cur = by.get(key);
+    if (!cur) by.set(key, { key, count: 1, last: e });
+    else {
+      cur.count += 1;
+      if (`${e.date}${e.createdAt || ''}` > `${cur.last.date}${cur.last.createdAt || ''}`) cur.last = e;
+    }
+  }
+  return [...by.values()]
+    .sort((a, b) => (b.count > 1) - (a.count > 1) || b.count - a.count || String(b.last.date).localeCompare(String(a.last.date)))
+    .slice(0, limit)
+    .map(({ key, last }) => ({
+      key, label: last.description || last.category || TYPE_LABEL[type],
+      category: last.category || '', description: last.description || '', amount: amountOf(last), cashType: last.cashType || 'register',
+    }));
+}
+
+/** 施術回数を数えるカテゴリか（物販・釣銭の補充などの入金に 1回を付けない） */
+export const countsTreatment = (category) => SALES_CATEGORIES.includes(category) && category !== '物販';
+
+/** 会計ソフトへの取り込み・控え用の表。お客様のお名前は出さない（古い日から。残高は表示中の範囲の現金） */
+export function cashbookRows(entries, { storeName, showStore, balances }) {
+  const head = ['日付', ...(showStore ? ['店舗'] : []), '区分', 'カテゴリ', '摘要', '入金', '出金', '支払い', '現金区分', ...(balances ? ['その日の終わりの現金残高'] : []), '記録者'];
+  const list = [...entries].sort((a, b) => String(a.date).localeCompare(String(b.date)) || String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
+  return [head, ...list.map((e, i) => [
+    e.date, ...(showStore ? [storeName(e.store)] : []), TYPE_LABEL[e.type] || e.type, e.category || '', e.description || '',
+    e.type === 'income' ? amountOf(e) : '', e.type === 'expense' ? amountOf(e) : '',
+    PAYMENT_LABEL[e.paymentMethod] || e.paymentMethod || '', isCash(e) ? CASH_TYPE_LABEL[e.cashType || 'register'] || e.cashType : '',
+    ...(balances ? [i === list.length - 1 || list[i + 1].date !== e.date ? balances.get(e.date) ?? '' : ''] : []),
+    e.recorder || '',
+  ])];
 }
 
 /** 顧客名の入力候補（最近の記録に出てきた名前を新しい順に） */

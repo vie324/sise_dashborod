@@ -33,6 +33,9 @@ export function categoryIcon(entry) {
 
 export const TYPE_LABEL = { income: '入金', expense: '出金' };
 
+/** 金種（金種で数える時の欄。大きい順） */
+export const DENOMINATIONS = [10000, 5000, 1000, 500, 100, 50, 10, 5, 1];
+
 // 旧画面と同じキー。端末に残っているデータをそのまま引き継ぐ
 export const CASHBOOK_CACHE_KEY = 'sise_cashbook_cache';
 export const MENU_ORDER_KEY = 'sise_menu_order_v1';

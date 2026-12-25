@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import Icon from '../../ui/Icon.jsx';
 import { Badge, Button, EmptyState, Field, IconButton, Input, Modal, Select, Skeleton, cx } from '../../ui/primitives.jsx';
+import NumberInput from '../../ui/number.jsx';
 import { confirmDialog } from '../../ui/feedback.jsx';
 import { yen } from '../../lib/format.js';
 
@@ -152,12 +153,7 @@ export default function MenuManager({ open, onClose, menu }) {
   const fid = (n) => `${idp}-${n}`;
 
   const reset = () => { setForm(EMPTY_FORM); setEditingId(null); };
-  // Modal は onClose が変わるたびに初期フォーカスをやり直すので、入力のたびに作り直さない
-  const close = useCallback(() => {
-    setForm(EMPTY_FORM);
-    setEditingId(null);
-    onClose();
-  }, [onClose]);
+  const close = () => { reset(); onClose(); };
 
   const price = parseInt(form.price, 10);
   const valid = form.name.trim() !== '' && form.price !== '' && Number.isFinite(price) && price >= 0;
@@ -189,10 +185,10 @@ export default function MenuManager({ open, onClose, menu }) {
   };
 
   return (
-    <Modal open={open} onClose={close} title="メニュー・クーポン管理" size="md"
+    <Modal open={open} onClose={close} title="メニュー・クーポン" size="md" dirty={!!(form.name || form.price)}
       footer={<Button variant="secondary" onClick={close}>閉じる</Button>}>
       <p className="mb-3 text-xs leading-relaxed text-muted">
-        登録したメニューは、記帳フォームのプルダウンから選ぶだけで金額が入ります。
+        登録しておくと、入金の記帳で選ぶだけで金額が入ります。
       </p>
 
       <form onSubmit={submit} className="mb-4 rounded-xl border border-line bg-surface-2 p-3">
@@ -212,8 +208,7 @@ export default function MenuManager({ open, onClose, menu }) {
             </Select>
           </Field>
           <Field label="金額（円）" htmlFor={fid('price')} required>
-            <Input id={fid('price')} type="number" inputMode="numeric" min="0" step="1" placeholder="0" className="num"
-              value={form.price} onChange={(e) => setForm((p) => ({ ...p, price: e.target.value }))} />
+            <NumberInput id={fid('price')} placeholder="0" value={form.price} onChange={(price) => setForm((p) => ({ ...p, price }))} />
           </Field>
         </div>
         <div className="mt-3 flex justify-end gap-2">
