@@ -191,7 +191,7 @@ export default function Team({ week: weekParam }) {
   const notSubmitted = totals.members - totals.submitted;
   const noChart = totals.members - totals.withChart;
   return (
-    <div className={cx('space-y-4 transition-opacity', res.stale || res.loading ? 'opacity-70' : '')}>
+    <div className={cx('space-y-4 transition-opacity', res.stale ? 'opacity-70' : '')}>
       {header}
       <WeekNav week={data.week} currentWeek={data.currentWeek} hrefFor={(w) => `/mandala/team/${w}`} className="!mb-0" />
       {members.length === 0 ? (

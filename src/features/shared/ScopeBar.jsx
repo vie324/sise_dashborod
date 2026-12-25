@@ -1,37 +1,91 @@
-import { useEffect, useState } from 'react';
-import { useApp } from '../../app/state.jsx';
+import { useEffect, useRef, useState } from 'react';
+import { FIRST_MONTH, useApp } from '../../app/state.jsx';
 import { navigate } from '../../app/router.js';
+import { setScopeBar } from '../../app/scope.js';
 import { MonthPicker, StorePicker } from '../../ui/pickers.jsx';
-import { Badge, Banner, cx } from '../../ui/primitives.jsx';
+import { Badge, Banner, Spinner, cx } from '../../ui/primitives.jsx';
 import Icon from '../../ui/Icon.jsx';
 import { isAdminLike } from '../../lib/access.js';
-import { addMonths } from '../../../shared/dates.js';
-import { dateJa, dateTimeJa } from '../../lib/format.js';
+import { addMonths, formatMonthJa, monthsBetween } from '../../../shared/dates.js';
+import { agoJa, dateJa, dateTimeJa } from '../../lib/format.js';
 
 /**
  * 画面上部の絞り込み（月・店舗）。下のすべての数字がこの範囲で計算される。
+ * PC では上に貼り付く。スマホでは下へ送って見えなくなると、上部バーに月・店舗が出る（app/Shell.jsx）
+ * @param {object} [data]  サマリなど（いつの数字かを出す）
+ * @param {boolean} [loading] 読み直している間（いつの数字かの所に「更新中」と出す）
  * @param {number} [maxAhead] 当月から何ヶ月先まで選べるか（目標設定用）
+ * @param {boolean} [showMonth] false なら月を出さない（月で分けない内容の時）
+ * @param {string} [rightClassName] 右側の段（data・right）に付けるクラス（スマホでは出さない時など）
  */
-export function ScopeBar({ data, maxAhead = 0, showStore = true, right, className = '' }) {
-  const { month, setMonth, storeId, setStoreId, stores, canSelectAll, allStoresLabel, today } = useApp();
+export function ScopeBar({ data, loading = false, maxAhead = 0, showMonth = true, showStore = true, right, rightClassName = 'flex', className = '' }) {
+  const { month, setMonth, storeId, setStoreId, storeName, stores, canSelectAll, allStoresLabel, thisMonth } = useApp();
+  const ref = useRef(null);
+  const max = addMonths(thisMonth, maxAhead);
+
+  useEffect(() => {
+    const base = { maxAhead, showMonth, showStore };
+    setScopeBar({ ...base, hidden: false });
+    const el = ref.current;
+    if (!el || !window.IntersectionObserver) return () => setScopeBar(null);
+    const io = new IntersectionObserver(([e]) => setScopeBar({ ...base, hidden: !e.isIntersecting && e.boundingClientRect.top < 80 }), { rootMargin: '-64px 0px 0px 0px' });
+    io.observe(el);
+    return () => { io.disconnect(); setScopeBar(null); };
+  }, [maxAhead, showMonth, showStore]);
+
+  // 目標の画面で先の月を見た後にほかの画面へ移った時など、この画面で選べない月なら今月にする
+  useEffect(() => {
+    if (monthsBetween(max, month) > 0) setMonth(max);
+  }, [max, month, setMonth]);
+
   return (
-    <div className={cx('mb-3 flex flex-wrap items-center gap-2 sm:mb-4', className)}>
-      <MonthPicker value={month} onChange={setMonth} min="2025-01" max={addMonths(today.slice(0, 7), maxAhead)} />
-      {showStore ? <StorePicker value={storeId} onChange={setStoreId} stores={stores} allowAll={canSelectAll} allLabel={allStoresLabel} /> : null}
-      <div className="flex min-w-0 flex-1 flex-wrap items-center justify-end gap-2">
-        {data ? <DataStamp data={data} /> : null}
-        {right}
+    <>
+      {/* 紙に出した時は、選ぶ欄の代わりに月・店舗の名前を出す */}
+      <p className="mb-3 hidden text-sm font-bold text-ink print:block">{[showMonth ? formatMonthJa(month) : '', showStore ? (storeId === 'all' ? allStoresLabel : storeName(storeId)) : ''].filter(Boolean).join('・')}</p>
+      <div ref={ref} className={cx('no-print mb-3 flex flex-wrap items-center gap-2 sm:mb-4',
+        'lg:sticky lg:top-0 lg:z-20 lg:-mx-8 lg:bg-canvas/95 lg:px-8 lg:py-2.5 lg:backdrop-blur', className)}>
+        {showMonth ? <MonthPicker value={month} onChange={setMonth} min={FIRST_MONTH} max={max} /> : null}
+        {showStore ? <StorePicker value={storeId} onChange={setStoreId} stores={stores} allowAll={canSelectAll} allLabel={allStoresLabel} className="flex-1 sm:flex-none" /> : null}
+        {showMonth && month !== thisMonth ? (
+          <button type="button" onClick={() => setMonth(thisMonth)}
+            className="order-2 inline-flex h-8 items-center gap-1 rounded-lg px-2.5 text-xs font-semibold text-brand-700 hover:bg-brand-50 dark:text-brand-200 dark:hover:bg-brand-500/15 sm:order-none">
+            <Icon name="undo-2" size={13} />今月へ
+          </button>
+        ) : null}
+        {data || right ? (
+          <div className={cx('order-1 min-w-0 grow basis-full flex-wrap items-center justify-between gap-2 sm:order-none sm:basis-0 sm:justify-end', rightClassName)}>
+            {data ? <DataStamp data={data} loading={loading} /> : <span />}
+            {right}
+          </div>
+        ) : null}
       </div>
-    </div>
+    </>
   );
 }
 
-export function DataStamp({ data }) {
+/** 1分ごとに描き直す（「3分前」の表示用） */
+function useMinute() {
+  const [, tick] = useState(0);
+  useEffect(() => {
+    const timer = setInterval(() => tick((x) => x + 1), 30 * 1000);
+    return () => clearInterval(timer);
+  }, []);
+}
+
+/** いつの数字か。押すと最新にする */
+export function DataStamp({ data, loading = false }) {
+  const { refresh, refreshing } = useApp();
+  useMinute();
   if (!data) return null;
+  const busy = loading || refreshing;
   return (
-    <span className="hidden items-center gap-2 text-xs text-muted sm:flex">
-      {data.mode === 'demo' ? <Badge tone="gold" icon="flask-conical">デモ</Badge> : <Badge tone="brand" icon="plug">SalonOne</Badge>}
-      <span className="hidden sm:inline">{dateJa(data.asOf)}時点・{dateTimeJa(data.generatedAt)}更新</span>
+    <span className="flex min-w-0 items-center gap-2 text-xs text-muted">
+      {data.mode === 'demo' ? <Badge tone="gold" icon="flask-conical">デモ</Badge> : <span className="hidden sm:inline-flex"><Badge tone="brand" icon="plug">SalonOne</Badge></span>}
+      <button type="button" onClick={refresh} disabled={refreshing} title={`${dateJa(data.asOf)}時点の数字（${dateTimeJa(data.generatedAt)} に更新）。押すと最新にします`}
+        className="-mx-1.5 inline-flex h-8 min-w-0 items-center gap-1.5 rounded-lg px-1.5 hover:bg-surface-3 hover:text-ink-2">
+        {busy ? <Spinner size={12} /> : <Icon name="refresh-cw" size={12} />}
+        <span className="truncate">{busy ? `更新中…（${agoJa(data.generatedAt)}の数字）` : `${agoJa(data.generatedAt)}に更新`}</span>
+      </button>
     </span>
   );
 }

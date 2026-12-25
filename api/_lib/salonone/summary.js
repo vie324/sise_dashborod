@@ -10,7 +10,7 @@
 //   スタッフ                    … 所属店舗の合計 + 自分の行だけ
 // ============================================================
 
-import { computeMonth, combineShops, combineRetention, cashByDay, cashUnknownByDay, upcomingNewReservations, openFirstVisits } from '../../../shared/metrics.js';
+import { computeMonth, combineShops, combineRetention, cashByDay, cashUnknownByDay, upcomingNewReservations, openFirstVisits, findFirstVisits } from '../../../shared/metrics.js';
 import { upcomingBreakdown } from '../../../shared/newBreakdown.js';
 import {
   computeStaffIncentive, computeRetentionIncentive, paymentPeriodOf, sumPeriod, summarizeIncentive, rulesForStore,
@@ -23,6 +23,7 @@ import {
 } from './provider.js';
 import { loadCloseDoc, saveCloseDoc, closeView } from './closes.js';
 import { loadCrossEntries, crossExclusions, crossCreditsByMonth } from './cross.js';
+import { loadLeadDocs } from './leadDocs.js';
 import { planKey } from '../../../shared/consumption.js';
 import { normalizeRole, isOwnerRole } from '../../../shared/roles.js';
 
@@ -111,6 +112,18 @@ function contract3ch(m) {
   const visits = ch.reduce((s, k) => s + n(m.newVisits && m.newVisits[k]), 0);
   const contracts = ch.reduce((s, k) => s + n(m.newContracts && m.newContracts[k]), 0);
   return { visits, contracts, ratePct: visits > 0 ? (contracts / visits) * 100 : null };
+}
+
+/** 目標を決める時の参考に出す、前月の実績（店舗ごと） */
+function prevReference(m) {
+  const c = contract3ch(m);
+  return {
+    consumedSales: n(m.consumedSales),
+    depositSales: n(m.depositSales),
+    newVisits: c.visits,
+    contractRatePct: c.ratePct == null ? null : Math.round(c.ratePct * 10) / 10,
+    memberCount: m.retention && m.retention.memberCount != null ? m.retention.memberCount : null,
+  };
 }
 
 export async function prepare(staffCtx, { refresh } = {}) {
@@ -255,6 +268,45 @@ function openNewVisits(data, months, storeIds, mapping, appCtx) {
   });
 }
 
+/** 新規台帳の記録（月ごと。Supabase につながらない時は null = 人数を出さない） */
+async function loadLeadRecords(months, storeIds, appCtx) {
+  if (appCtx.dbError) return null;
+  try {
+    return new Map(await Promise.all(months.map(async (m) => [m, await loadLeadDocs(m, storeIds)])));
+  } catch (e) {
+    console.warn('[salonone] lead records read failed:', e && e.message ? e.message : e);
+    return null;
+  }
+}
+
+/** 新規台帳の人数と、まだ記録していない人数（新規台帳の「未記録」と同じ数え方。月・店舗ごと） */
+function leadCounts(data, months, storeIds, docs, mapping) {
+  if (!docs) return null;
+  return months.map((month) => {
+    const byStore = new Map(storeIds.map((id) => [id, { storeId: id, total: 0, unrecorded: 0 }]));
+    for (const [key, v] of findFirstVisits(data.receptions, month)) {
+      const row = byStore.get(mapping.shopToStore.get(v.r.shopId));
+      if (!row) continue;
+      row.total += 1;
+      if (!(docs.get(month).get(row.storeId) || { records: {} }).records[key]) row.unrecorded += 1;
+    }
+    return { month, stores: [...byStore.values()] };
+  });
+}
+
+/** 終わったのにまだ確定していない、1つ前の支給期間（オーナー・管理者が今月を見ている時だけ） */
+async function loadPendingClose(month, scope, appCtx) {
+  if (!scope.all || appCtx.dbError || month !== monthOf(todayJst())) return null;
+  const last = paymentPeriodOf(addMonths(paymentPeriodOf(month).months[0], -1));
+  if (last.preview) return null;
+  try {
+    const doc = await loadCloseDoc(last.months[0]);
+    return doc.current ? null : { month: last.months[last.months.length - 1], label: last.label };
+  } catch (_) {
+    return null;
+  }
+}
+
 /** 施術 1回分の金額がわからなかった来店（月・条件で絞る）→ 件数とプラン名（多い順） */
 function unknownPlanVisits(receptions, months, where = () => true) {
   const byPlan = new Map();
@@ -334,7 +386,7 @@ export async function buildSummary(staffCtx, { month, storeId, refresh, refreshO
   ];
   // 系列店での契約は、2,000円をその月に付け、契約した店舗の新規契約（生涯基準なので後の月の契約も）から除く
   const crossMonths = listMonths([...months, ...receptionMonths].sort()[0], addMonths(last, 2));
-  const [data, close, cross] = await Promise.all([
+  const [data, close, cross, leadDocs, pendingClose] = await Promise.all([
     loadDataset(appCtx, master, {
       months,
       receptionMonths,
@@ -348,6 +400,8 @@ export async function buildSummary(staffCtx, { month, storeId, refresh, refreshO
     }),
     loadCloseRecord(period, appCtx),
     loadCrossRecord(crossMonths, appCtx),
+    loadLeadRecords([prevMonth, month], selectedStoreIds, appCtx),
+    loadPendingClose(month, scope, appCtx),
   ]);
   // スタッフの合算: 合算したスタッフに付けた系列店での契約は、合算先のスタッフの分
   cross.entries = cross.entries.map((e) => (mapping.staffOf(e.creditKey) === e.creditKey ? e : { ...e, creditKey: mapping.staffOf(e.creditKey) }));
@@ -391,6 +445,7 @@ export async function buildSummary(staffCtx, { month, storeId, refresh, refreshO
       ...(pickMetrics(merged) || EMPTY_METRICS),
       contract3ch: contract3ch(merged || {}),
       prevConsumedSales: prevMerged ? n(prevMerged.consumedSales) : null,
+      prev: prevMerged ? prevReference(prevMerged) : null,
       retention,
       retentionIncentive: computeRetentionIncentive(retention),
       parts: shopIds.length > 1 ? shopIds.map((id) => {
@@ -481,6 +536,7 @@ export async function buildSummary(staffCtx, { month, storeId, refresh, refreshO
       // 表示中の店舗での実績（売上分析のスタッフ別・店舗内シェア）
       scopeMetrics: pickMetrics(inScope) || EMPTY_METRICS,
       prevConsumedSales: prev && prev.staff[s1.id] ? n(prev.staff[s1.id].consumedSales) : (prev ? 0 : null),
+      prevDepositSales: prev && prev.staff[s1.id] ? n(prev.staff[s1.id].depositSales) : (prev ? 0 : null),
       daily: m ? m.daily.map((d) => ({ date: d.date, consumedSales: d.consumedSales, depositSales: d.depositSales, treatmentCount: d.treatmentCount })) : [],
       // この月の系列店での契約（2,000円の内訳）
       crossStore: cross.entries
@@ -594,6 +650,9 @@ export async function buildSummary(staffCtx, { month, storeId, refresh, refreshO
     upcomingNew,
     // 会計が済んでいないまま日が過ぎた新規の予約（表示中の月と支給期間の月。店長以上）
     openNew: ownOnly ? [] : openNewVisits(data, [...new Set([month, ...period.months])].sort(), selectedStoreIds, mapping, appCtx),
+    // 新規台帳の人数と、まだ契約の結果を記録していない人数（前の月とこの月。「今日やること」・メニューの件数）
+    leads: leadCounts(data, [prevMonth, month], selectedStoreIds, leadDocs, mapping),
+    pendingClose,
     close: closeInfo,
     // 支給期間の系列店での契約の件数と、契約した店舗の SalonOne の契約と結びついていない件数（店長以上）
     cross: ownOnly ? null : {

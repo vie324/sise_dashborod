@@ -46,7 +46,7 @@ export default function SettingsPage() {
   };
   return (
     <div>
-      <PageHeader title="設定" subtitle="SalonOne 連携・カウンセリングフォーム・スタッフと URL・店舗・インセンティブ制度・表示" />
+      <PageHeader inBar title="設定" subtitle="SalonOne 連携・カウンセリングフォーム・スタッフと URL・店舗・インセンティブ制度・表示" />
       <Segmented
         className="mb-4"
         value={tab}

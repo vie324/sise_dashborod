@@ -9,12 +9,15 @@
 // 2. esbuild で src/main.jsx をバンドル → public/assets/app.js
 //    （施術ツールなど重い画面は開いた時に読む別ファイル public/assets/chunks/ に分ける）
 // 3. Tailwind CLI で src/styles/app.css をビルド → public/assets/app.css
+// 4. 画面のもとになるファイルの中身から版の番号を決め、app.js と public/assets/version.json に入れる
+//    （開いたままの画面が、新しい版が公開されたことに気づくため。src/lib/version.js）
 //
 // Vercel では vercel.json の buildCommand から実行される。
 // ============================================================
 
 import * as esbuild from 'esbuild';
 import { spawn, spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -94,6 +97,21 @@ export function generateIcons() {
 }
 
 // ------------------------------------------------------------
+// 版の番号（画面のもとになるファイルが同じなら同じ番号）
+// ------------------------------------------------------------
+function buildId() {
+  const hash = createHash('sha256');
+  const all = (dir) => fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
+    const p = path.join(dir, e.name);
+    return e.isDirectory() ? all(p) : [p];
+  });
+  const files = [...all(srcDir), ...all(path.join(root, 'shared')), ...['tailwind.config.cjs', 'package-lock.json', 'public/index.html'].map((f) => path.join(root, f))];
+  for (const f of files.filter((x) => !x.endsWith('.generated.js')).sort()) hash.update(path.relative(root, f)).update(fs.readFileSync(f));
+  return hash.digest('hex').slice(0, 12);
+}
+const version = watch ? 'dev' : buildId();
+
+// ------------------------------------------------------------
 // 2. JS
 // ------------------------------------------------------------
 const esbuildOptions = {
@@ -114,7 +132,10 @@ const esbuildOptions = {
   legalComments: 'none',
   // 日本語を \uXXXX にせずそのまま出す（サイズが小さくなる）
   charset: 'utf8',
-  define: { 'process.env.NODE_ENV': JSON.stringify(watch ? 'development' : 'production') },
+  define: {
+    'process.env.NODE_ENV': JSON.stringify(watch ? 'development' : 'production'),
+    __BUILD_ID__: JSON.stringify(version),
+  },
   logLevel: 'info',
 };
 
@@ -129,6 +150,7 @@ fs.mkdirSync(outDir, { recursive: true });
 fs.rmSync(path.join(outDir, 'chunks'), { recursive: true, force: true });
 const iconCount = generateIcons();
 console.log(`icons: ${iconCount}`);
+fs.writeFileSync(path.join(outDir, 'version.json'), `${JSON.stringify({ id: version })}\n`);
 
 if (watch) {
   const ctx = await esbuild.context({

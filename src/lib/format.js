@@ -70,3 +70,14 @@ export function dateTimeJa(iso) {
     return String(iso);
   }
 }
+
+/** 何分前・何時間前か。1日より前は日時（'たった今' / '3分前' / '2時間前' / '12/24 18:30'） */
+export function agoJa(iso, now = Date.now()) {
+  const t = Date.parse(iso);
+  if (Number.isNaN(t)) return '';
+  const min = Math.floor((now - t) / 60000);
+  if (min < 1) return 'たった今';
+  if (min < 60) return `${min}分前`;
+  if (min < 24 * 60) return `${Math.floor(min / 60)}時間前`;
+  return dateTimeJa(iso);
+}

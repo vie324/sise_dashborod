@@ -1,5 +1,6 @@
+import { useState } from 'react';
 import Icon from '../../ui/Icon.jsx';
-import { Badge, Card, EmptyState, Skeleton, cx } from '../../ui/primitives.jsx';
+import { Badge, Button, Card, EmptyState, Segmented, Skeleton, cx } from '../../ui/primitives.jsx';
 import { dateTimeJa, yen } from '../../lib/format.js';
 import { CASH_TYPE_LABEL, PAYMENT_LABEL, TYPE_LABEL } from './constants.js';
 
@@ -8,6 +9,7 @@ import { CASH_TYPE_LABEL, PAYMENT_LABEL, TYPE_LABEL } from './constants.js';
 // ------------------------------------------------------------
 // サーバーは記録の追加・編集・削除ごとに cashbook_log へ before / after
 // （DB の列名のままの JSON）を残している。編集は変わった項目だけを並べる。
+// 削除した記録は、ここから戻せる
 // ============================================================
 
 const ACTIONS = {
@@ -15,9 +17,20 @@ const ACTIONS = {
   add: { label: '追加', icon: 'plus', tone: 'good' },
   update: { label: '編集', icon: 'pencil', tone: 'info' },
   delete: { label: '削除', icon: 'trash-2', tone: 'bad' },
+  restore: { label: '元に戻す', icon: 'undo-2', tone: 'good' },
   dailyClose: { label: '日次締め', icon: 'lock', tone: 'gold' },
+  reopenDay: { label: '締めの取り消し', icon: 'lock-keyhole-open', tone: 'bad' },
   bulkSave: { label: '一括保存', icon: 'file-text', tone: 'neutral' },
 };
+
+/** 絞り込み（どの操作を出すか） */
+const FILTERS = [
+  { value: 'all', label: 'すべて' },
+  { value: 'add', label: '追加', actions: ['create', 'add', 'restore', 'bulkSave'] },
+  { value: 'update', label: '編集', actions: ['update'] },
+  { value: 'delete', label: '削除', actions: ['delete'] },
+  { value: 'close', label: '締め', actions: ['dailyClose', 'reopenDay'] },
+];
 
 const FIELDS = [
   ['date', '日付'],
@@ -55,6 +68,7 @@ function fieldText(key, value, storeName) {
 function summaryOf(row) {
   if (!row) return '';
   const parts = [TYPE_LABEL[row.type] || '', row.category || '', row.amount != null ? yen(row.amount) : ''];
+  if (row.description) parts.push(row.description);
   if (row.customer_name) parts.push(row.customer_name);
   return parts.filter(Boolean).join('・');
 }
@@ -63,9 +77,10 @@ function summaryOf(row) {
 function describeLog(log, storeName) {
   const before = parse(log.before);
   const after = parse(log.after);
-  if (log.action === 'dailyClose' && after) {
-    const summary = `金庫 ${yen(after.safe_balance)}・小口 ${yen(after.petty_balance)}・レジ ${yen(after.register_balance)}`;
-    return { summary, changes: [], date: after.date };
+  const close = log.action === 'dailyClose' ? after : log.action === 'reopenDay' ? before : null;
+  if (close) {
+    const summary = `レジ ${yen(close.register_balance)}・小口 ${yen(close.petty_balance)}・金庫 ${yen(close.safe_balance)}`;
+    return { summary, changes: [], date: close.date };
   }
   if (log.action === 'update' && before && after) {
     const changes = FIELDS
@@ -77,7 +92,7 @@ function describeLog(log, storeName) {
   return { summary: summaryOf(row), changes: [], date: row ? row.date : '' };
 }
 
-function LogItem({ log, storeName, showStore }) {
+function LogItem({ log, storeName, showStore, onRestore }) {
   const a = ACTIONS[log.action] || { label: log.action || '操作', icon: 'file-text', tone: 'neutral' };
   const d = describeLog(log, storeName);
   return (
@@ -114,30 +129,45 @@ function LogItem({ log, storeName, showStore }) {
             ))}
           </ul>
         ) : null}
-        {log.entryId ? <p className="mt-1 truncate text-[10px] text-muted">ID: {log.entryId}</p> : null}
+        {onRestore ? <Button size="sm" variant="subtle" icon="undo-2" className="mt-2" onClick={() => onRestore(log.entryId)}>この記録を元に戻す</Button> : null}
       </div>
     </li>
   );
 }
 
-export default function AuditLogTab({ logs, storeId, storeName, showStore, loading }) {
-  const list = storeId === 'all' ? logs : logs.filter((l) => !l.storeId || String(l.storeId) === storeId);
+/**
+ * @param {(entryId:string) => void} onRestore 削除した記録を戻す
+ * @param {(entryId:string) => boolean} exists 記録が今あるか（戻し済みなら「元に戻す」を出さない）
+ */
+export default function AuditLogTab({ logs, storeId, storeName, showStore, loading, isDayClosed, exists, onRestore }) {
+  const [filter, setFilter] = useState('all');
+  const inScope = storeId === 'all' ? logs : logs.filter((l) => !l.storeId || String(l.storeId) === storeId);
+  const allow = (FILTERS.find((f) => f.value === filter) || FILTERS[0]).actions;
+  const list = allow ? inScope.filter((l) => allow.includes(l.action)) : inScope;
+  // 同じ記録を何度か消していたら、いちばん新しい削除にだけ「元に戻す」を出す
+  const seen = new Set();
+  const restorable = new Set();
+  for (const l of inScope) {
+    if (l.action !== 'delete' || !l.entryId || seen.has(l.entryId)) continue;
+    seen.add(l.entryId);
+    const row = parse(l.before);
+    if (row && row.date && !exists(l.entryId) && !isDayClosed(row.date, row.store_id)) restorable.add(l);
+  }
   return (
-    <Card
-      title="操作ログ（監査証跡）"
-      subtitle="出納帳の追加・編集・削除を、誰がいつ行ったか記録しています（直近100件）"
-      icon="shield-check"
-    >
-      {loading && list.length === 0 ? (
+    <Card title="操作ログ" subtitle="だれが・いつ・何を変えたかの記録です（新しい100件まで）" icon="shield-check">
+      {inScope.length ? <Segmented size="sm" value={filter} onChange={setFilter} options={FILTERS} ariaLabel="操作の種類" className="mb-3" /> : null}
+      {loading && inScope.length === 0 ? (
         <div className="space-y-3" aria-busy="true">
           <Skeleton className="h-12 w-full" />
           <Skeleton className="h-12 w-full" />
         </div>
-      ) : list.length === 0 ? (
+      ) : inScope.length === 0 ? (
         <EmptyState icon="shield" title="操作ログはまだありません" message="記録の追加・編集・削除を行うと、ここに残ります。" />
+      ) : list.length === 0 ? (
+        <EmptyState compact icon="search" title="当てはまる操作はありません" />
       ) : (
         <ul className="divide-y divide-line">
-          {list.map((log, i) => <LogItem key={`${log.timestamp}:${log.entryId}:${i}`} log={log} storeName={storeName} showStore={showStore} />)}
+          {list.map((log, i) => <LogItem key={`${log.timestamp}:${log.entryId}:${i}`} log={log} storeName={storeName} showStore={showStore} onRestore={restorable.has(log) ? onRestore : null} />)}
         </ul>
       )}
     </Card>

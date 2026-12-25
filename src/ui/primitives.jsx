@@ -1,6 +1,8 @@
-import { useEffect, useRef, useId } from 'react';
+import { useEffect, useId, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import Icon from './Icon.jsx';
+import { confirmDialog } from './confirm.js';
+import { useFocusTrap, useKeyboardInset, useOverlay, useSwipeToClose } from './overlay.js';
 
 const cx = (...a) => a.filter(Boolean).join(' ');
 export { cx };
@@ -77,7 +79,7 @@ export function Card({ title, subtitle, icon, actions, children, className = '',
   return (
     <Tag className={cx('card', className)} {...rest}>
       {hasHeader ? (
-        <header className={cx('flex items-start justify-between gap-3', pad ? 'px-4 pt-4 sm:px-5 sm:pt-5' : 'px-4 pt-4')}>
+        <header className={cx('flex items-start justify-between gap-3', pad ? 'px-4 pt-4 sm:px-5 sm:pt-5' : 'px-4 pb-3 pt-4')}>
           <div className="min-w-0">
             {title ? (
               <h2 className="flex items-center gap-2 text-[15px] font-bold text-ink">
@@ -142,8 +144,16 @@ export function Banner({ tone = 'info', title, children, action, className = '' 
 // Segmented（タブ）
 // ------------------------------------------------------------
 export function Segmented({ value, onChange, options, size = 'md', className = '', ariaLabel }) {
+  const ref = useRef(null);
+  // 横にはみ出している時は、選んでいるものが見える位置まで送る（スマホ）
+  useEffect(() => {
+    const box = ref.current;
+    const el = box && box.querySelector('[aria-selected="true"]');
+    if (!el || box.scrollWidth <= box.clientWidth) return;
+    box.scrollTo({ left: el.offsetLeft - (box.clientWidth - el.offsetWidth) / 2, behavior: 'smooth' });
+  }, [value]);
   return (
-    <div role="tablist" aria-label={ariaLabel} className={cx('inline-flex max-w-full gap-1 overflow-x-auto rounded-xl bg-surface-3 p-1', className)}>
+    <div ref={ref} role="tablist" aria-label={ariaLabel} className={cx('relative inline-flex max-w-full gap-1 overflow-x-auto rounded-xl bg-surface-3 p-1 [scrollbar-width:none]', className)}>
       {options.map((o) => {
         const active = o.value === value;
         return (
@@ -166,6 +176,20 @@ export function Segmented({ value, onChange, options, size = 'md', className = '
         );
       })}
     </div>
+  );
+}
+
+/**
+ * 押して選ぶ丸いボタン（1つだけ選ぶ時は role="radiogroup" の中に並べる。role="check" はいくつでも選べる）
+ * @param {string} [icon] 選んでいない時に出す印
+ */
+export function Choice({ on, tone = 'brand', role = 'radio', icon, onClick, className = '', children, ...rest }) {
+  return (
+    <button type="button" role={role === 'radio' ? 'radio' : undefined} aria-checked={role === 'radio' ? on : undefined} aria-pressed={role === 'radio' ? undefined : on} onClick={onClick} {...rest}
+      className={cx('inline-flex min-h-[40px] max-w-full items-center gap-1 rounded-full border px-3 py-1 text-left text-xs font-semibold leading-tight transition-colors',
+        on ? (tone === 'bad' ? 'border-[#c43434] bg-[#c43434] text-white' : 'border-brand-600 bg-brand-600 text-white dark:border-brand-400 dark:bg-brand-500') : 'border-line bg-surface text-ink-2 hover:bg-surface-2', className)}>
+      {on ? <Icon name="check" size={13} className="shrink-0" /> : icon ? <Icon name={icon} size={13} className="shrink-0 text-muted" /> : null}{children}
+    </button>
   );
 }
 
@@ -226,11 +250,15 @@ export function Skeleton({ className = '' }) {
   return <div className={cx('animate-pulse rounded-lg bg-surface-3', className)} />;
 }
 
-export function PageHeader({ title, subtitle, actions, children }) {
+/**
+ * @param {boolean} [inBar] スマホの上部バーに同じ名前が出ている画面。スマホでは見出しを見せない（読み上げには残す）。
+ *   actions をスマホでも出す時は、下の余白（mb-4 sm:mb-0）を actions 側に付ける
+ */
+export function PageHeader({ title, subtitle, actions, children, inBar = false }) {
   return (
-    <div className="mb-4 flex flex-col gap-3 sm:mb-5 sm:flex-row sm:items-end sm:justify-between">
+    <div className={cx('flex flex-col sm:mb-5 sm:flex-row sm:items-end sm:justify-between sm:gap-3', inBar ? '' : 'mb-4 gap-3')}>
       <div className="min-w-0">
-        <h1 className="text-xl font-bold tracking-tight text-ink sm:text-2xl">{title}</h1>
+        <h1 className={cx('text-xl font-bold tracking-tight text-ink sm:text-2xl', inBar ? 'sr-only sm:not-sr-only' : '')}>{title}</h1>
         {/* 説明文はスマホでは省く（数字を 1画面目に入れるため） */}
         {subtitle ? <p className="mt-1 hidden text-[13px] text-muted sm:block">{subtitle}</p> : null}
         {children}
@@ -243,37 +271,44 @@ export function PageHeader({ title, subtitle, actions, children }) {
 // ------------------------------------------------------------
 // Modal（モバイルでは下から出るシート）
 // ------------------------------------------------------------
-export function Modal({ open, onClose, title, children, footer, size = 'md' }) {
+/**
+ * Escape・背景・スマホの「戻る」・見出しを下へ払う のどれでも閉じる（ui/overlay.js）。
+ * @param {React.ReactNode} [headerActions] 見出しの右（閉じるボタンの左）に置く操作（前後の人へ移る など）
+ * @param {boolean} [dirty] 保存していない入力がある。true の間は、閉じる前に破棄してよいか確かめる
+ */
+export function Modal({ open, onClose, title, subtitle, children, footer, size = 'md', headerActions, dirty = false, bodyRef }) {
   const titleId = useId();
+  const boxRef = useRef(null);
   const panelRef = useRef(null);
-  // onClose を毎回作り直す呼び出し元でも、入力中にフォーカスが先頭へ戻らないよう
-  // 開いた時の 1回だけ初期フォーカスを当て、閉じる処理は ref から呼ぶ
-  const onCloseRef = useRef(onClose);
-  onCloseRef.current = onClose;
-  useEffect(() => {
-    if (!open) return undefined;
-    const onKey = (e) => { if (e.key === 'Escape' && onCloseRef.current) onCloseRef.current(); };
-    document.addEventListener('keydown', onKey);
-    const prev = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    const t = setTimeout(() => {
-      const el = panelRef.current && panelRef.current.querySelector('input, select, textarea, button:not([data-close])');
-      if (el) el.focus();
-    }, 30);
-    return () => { clearTimeout(t); document.removeEventListener('keydown', onKey); document.body.style.overflow = prev; };
-  }, [open]);
+  const requestClose = async () => {
+    if (dirty && !(await confirmDialog({ title: '入力した内容を破棄しますか？', message: 'まだ保存していません。', confirmLabel: '破棄して閉じる', cancelLabel: '入力に戻る', variant: 'danger' }))) return;
+    if (onClose) onClose();
+  };
+  useOverlay(open, requestClose);
+  useFocusTrap(open, panelRef);
+  useKeyboardInset(open, boxRef, panelRef);
+  const swipe = useSwipeToClose(panelRef, requestClose);
   if (!open) return null;
   const width = size === 'lg' ? 'sm:max-w-3xl' : size === 'sm' ? 'sm:max-w-sm' : 'sm:max-w-lg';
   return createPortal(
-    <div className="fixed inset-0 z-[60] flex items-end justify-center sm:items-center sm:p-4" role="dialog" aria-modal="true" aria-labelledby={titleId}>
-      <div className="absolute inset-0 animate-fade-in bg-black/40 backdrop-blur-[2px]" onClick={onClose} />
-      <div ref={panelRef} className={cx('relative flex max-h-[92vh] w-full animate-sheet-up flex-col rounded-t-2xl bg-surface shadow-pop sm:animate-rise-in sm:rounded-2xl', width)}>
-        <div className="flex items-center justify-between gap-3 border-b border-line px-4 py-3 sm:px-5">
-          <h2 id={titleId} className="text-[15px] font-bold text-ink">{title}</h2>
-          <IconButton icon="x" label="閉じる" size="sm" onClick={onClose} data-close />
+    <div ref={boxRef} className="fixed inset-0 z-[60] flex items-end justify-center sm:items-center sm:p-4" role="dialog" aria-modal="true" aria-labelledby={titleId}>
+      <div className="absolute inset-0 animate-fade-in bg-black/40 backdrop-blur-[2px]" onClick={requestClose} />
+      <div ref={panelRef} className={cx('relative flex max-h-[92vh] max-h-[92dvh] w-full animate-sheet-up flex-col rounded-t-2xl bg-surface shadow-pop sm:animate-rise-in sm:rounded-2xl', width)}>
+        <div {...swipe} className="touch-none select-none border-b border-line sm:touch-auto sm:select-auto">
+          <span className="mx-auto mt-2 block h-1 w-9 rounded-full bg-line-strong sm:hidden" aria-hidden="true" />
+          <div className="flex items-center justify-between gap-2 px-4 pb-3 pt-2 sm:px-5 sm:py-3">
+            <div className="min-w-0">
+              <h2 id={titleId} className="truncate text-[15px] font-bold text-ink">{title}</h2>
+              {subtitle ? <p className="truncate text-[11px] text-muted">{subtitle}</p> : null}
+            </div>
+            <div className="flex shrink-0 items-center gap-0.5">
+              {headerActions}
+              <IconButton icon="x" label="閉じる" size="sm" onClick={requestClose} data-close />
+            </div>
+          </div>
         </div>
-        <div className="flex-1 overflow-y-auto px-4 py-4 sm:px-5">{children}</div>
-        {footer ? <div className="flex items-center justify-end gap-2 border-t border-line px-4 py-3 sm:px-5 safe-bottom">{footer}</div> : null}
+        <div ref={bodyRef} className="flex-1 overflow-y-auto overscroll-contain px-4 py-4 sm:px-5">{children}</div>
+        {footer ? <div className="flex items-center justify-end gap-2 border-t border-line px-4 pt-3 pb-[calc(0.75rem+env(safe-area-inset-bottom))] sm:px-5">{footer}</div> : null}
       </div>
     </div>,
     document.body,

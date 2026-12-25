@@ -432,3 +432,26 @@ test('出納帳への取り込み: SalonOne から取り直せず前回の金額
   const { data } = await db.from('cashbook').select('*').eq('date', '2026-11-02');
   assert.equal((data || []).length, 0);
 });
+
+test('終わったのに確定していない支給期間: オーナー・管理者が今月を見ている時だけ知らせ、確定すると消える', async () => {
+  const pending = async (staffCtx, month, storeId = 'all') => (await summary.buildSummary(staffCtx, { month, storeId })).pendingClose;
+  const OWNER = { valid: true, staffId: 'st-yamada', role: 'owner', storeIds: [], name: '山田' };
+  await db.from('dash_config').delete().eq('key', 'incentive.close.2026-11');
+  // 制度の最初の期間（11〜12月）の間は、前の期間が無い
+  at('2026-12-20T12:00:00+09:00');
+  assert.equal(await pending(null, '2026-12'), null);
+  // 1月になると、11〜12月が確定していないことを知らせる（開く月は 12月）
+  at('2027-01-05T12:00:00+09:00');
+  provider.clearSalonOneCache();
+  const p = await pending(null, '2027-01');
+  assert.equal(p.month, '2026-12');
+  assert.match(p.label, /11月.*12月/);
+  assert.equal((await pending(OWNER, '2027-01')).month, '2026-12');
+  assert.equal(await pending(null, '2026-12'), null); // 今月以外を見ている時は出さない
+  assert.equal(await pending(MANAGER, '2027-01'), null);
+  assert.equal(await pending(SATO, '2027-01'), null);
+  const done = await summary.closePeriod(null, { month: '2026-11', operator: 'オーナー', force: true });
+  assert.ok(done, '確定できる');
+  assert.equal(await pending(null, '2027-01'), null);
+  await db.from('dash_config').delete().eq('key', 'incentive.close.2026-11');
+});

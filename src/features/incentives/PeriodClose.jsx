@@ -5,6 +5,7 @@ import { showToast, confirmDialog } from '../../ui/feedback.jsx';
 import { isAdminLike, isManagerOrAbove, displayName } from '../../lib/access.js';
 import { closeIncentivePeriod, reopenIncentivePeriod } from '../../lib/hooks.js';
 import { yen, dateTimeJa } from '../../lib/format.js';
+import { saveText } from '../../lib/csv.js';
 import { incentiveCsv } from '../../../shared/incentive.js';
 import { monthOf, monthsBetween } from '../../../shared/dates.js';
 
@@ -14,18 +15,6 @@ import { monthOf, monthsBetween } from '../../../shared/dates.js';
 // 契約数（生涯基準）・会員数（取得した時点）は後から変わることがあるので、支給期間が終わったら
 // その時点の金額を確定して保存する。確定した後は、画面の「支給期間の合計」は確定した金額になる。
 // ============================================================
-
-function saveText(text, filename) {
-  const blob = new Blob([text], { type: 'text/csv;charset=utf-8' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
 
 /** 見込みの一覧（summary.staff）を確定の記録と同じ形にする */
 const liveRows = (staff) => staff.map((r) => ({ key: r.key, name: r.name, storeName: r.storeName, total: r.period.total, months: r.period.months }));

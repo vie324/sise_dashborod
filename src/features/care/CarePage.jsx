@@ -9,7 +9,8 @@ import TreatmentReport from './report/TreatmentReport.jsx';
 // ------------------------------------------------------------
 // 来店の流れ（カウンセリング → 施術前の姿勢チェック → 施術後のレポート）の順に並べる。
 // どれも表示を切り替えるだけで中身は残す（施術前の Before 写真を撮った後に
-// レポート側を開いても消えないように）。最後に開いていたものを覚えておく。
+// レポート側を開いても消えないように。ほかの画面へ移った時も残る → app/App.jsx の KeptCare）。
+// 最後に開いていたものを覚えておく。
 // ============================================================
 
 const TOOL_KEY = 'sise_care_tool';
@@ -28,7 +29,8 @@ function readTool() {
   }
 }
 
-export default function CarePage() {
+/** @param {boolean} [active] この画面を見ているか（ほかの画面の裏にある間は false） */
+export default function CarePage({ active = true }) {
   const [tool, setTool] = useState(readTool);
 
   const changeTool = (next) => {
@@ -40,18 +42,19 @@ export default function CarePage() {
   return (
     <>
       <PageHeader
+        inBar
         title="施術ツール"
         subtitle="本日のお客様へのご説明・プランのご提案、姿勢分析、施術レポートの作成ができます"
-        actions={<Segmented value={tool} onChange={changeTool} options={TOOLS} ariaLabel="ツールの切り替え" />}
+        actions={<Segmented value={tool} onChange={changeTool} options={TOOLS} ariaLabel="ツールの切り替え" className="mb-4 sm:mb-0" />}
       />
       <div hidden={tool !== 'counseling'}>
-        <Counseling active={tool === 'counseling'} onOpenTool={changeTool} />
+        <Counseling active={active && tool === 'counseling'} onOpenTool={changeTool} />
       </div>
       <div hidden={tool !== 'posture'}>
-        <PostureAnalysis active={tool === 'posture'} />
+        <PostureAnalysis active={active && tool === 'posture'} />
       </div>
       <div hidden={tool !== 'report'}>
-        <TreatmentReport active={tool === 'report'} />
+        <TreatmentReport active={active && tool === 'report'} />
       </div>
     </>
   );

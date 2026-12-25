@@ -28,9 +28,9 @@ import { findFirstVisits } from '../../../shared/metrics.js';
 import { resolveChannel, channelLabel } from '../../../shared/channels.js';
 import { addMonths, isMonth, listMonths } from '../../../shared/dates.js';
 import { LOST_REASONS, cleanReasonTags, reasonPartsOf } from '../../../shared/leads.js';
+import { LEADS_PREFIX, leadsKeyOf, loadLeadDocs } from './leadDocs.js';
 
-export const LEADS_PREFIX = 'newcust.';
-export const leadsKeyOf = (month, storeId) => `${LEADS_PREFIX}${month}.${storeId}`;
+export { LEADS_PREFIX, leadsKeyOf, loadLeadDocs };
 export const OUTCOMES = Object.freeze({ contracted: '契約できた', lost: '契約できなかった' });
 const PLAN_MAX = 60;
 const MENU_MAX = 60;
@@ -50,20 +50,6 @@ function recordView(rec) {
     outcome: rec.outcome, plan: rec.plan || null, reasons: tags, reason: memo || null, menu: rec.menu || null,
     updatedAt: rec.updatedAt || null, updatedBy: rec.updatedBy || '',
   };
-}
-
-/** 店舗ごとの記録（月） */
-export async function loadLeadDocs(month, storeIds) {
-  const out = new Map(storeIds.map((id) => [id, { records: {} }]));
-  if (!storeIds.length) return out;
-  const { data, error } = await supabase.from('dash_config').select('key, value').in('key', storeIds.map((id) => leadsKeyOf(month, id)));
-  if (error) throw error;
-  for (const row of data || []) {
-    const storeId = String(row.key).slice(leadsKeyOf(month, '').length);
-    const v = row.value && typeof row.value === 'object' ? row.value : {};
-    out.set(storeId, { records: v.records && typeof v.records === 'object' ? v.records : {} });
-  }
-  return out;
 }
 
 async function loadMenuOptions() {
@@ -186,65 +172,91 @@ export async function buildLeads(staffCtx, { month, storeId, refresh = false } =
   };
 }
 
+/** 入力から 1人分の記録を作る（outcome が空なら null = 記録を消す） */
+function recordOf(ctx, storeId, hit, input, operator) {
+  const outcome = input.outcome ? String(input.outcome) : '';
+  if (!outcome) return null;
+  if (!Object.prototype.hasOwnProperty.call(OUTCOMES, outcome)) throw new AccessError('契約できたか・できなかったかを選んでください', 400);
+  const plan = outcome === 'contracted' ? oneLine(input.plan, PLAN_MAX) : '';
+  const reasons = outcome === 'lost' ? cleanReasonTags(input.reasons) : [];
+  const reason = outcome === 'lost' ? multiLine(input.reason, REASON_MAX) : '';
+  if (outcome === 'contracted' && !plan) throw new AccessError('契約したプランを選んでください', 400);
+  if (outcome === 'lost' && !reasons.length && !reason) throw new AccessError('契約できなかった理由を選ぶか、メモを入力してください', 400);
+  const { mapping, master, appCtx } = ctx;
+  const merged = mapping.shopsOf(storeId).length > 1;
+  return {
+    outcome,
+    plan: plan || null,
+    reasons: outcome === 'lost' ? reasons : null,
+    reason: reason || null,
+    menu: oneLine(input.menu, MENU_MAX) || null,
+    receptionId: ridOf(hit.r),
+    date: hit.r.date,
+    // 未契約の理由の一覧で SalonOne を呼ばずに出すための写し（お名前は持たない）
+    customerNumber: String(hit.r.customerNumber || ''),
+    staffName: String(hit.r.staffName || ''),
+    sourceName: hit.sourceName || '',
+    channel: resolveChannel(hit.sourceName || '', appCtx.config['salonone.channelMap'] || {}),
+    menus: Array.isArray(hit.r.menus) ? hit.r.menus : [],
+    shopName: merged ? (master.shops.find((sh) => String(sh.id) === String(hit.r.shopId)) || {}).name || null : null,
+    updatedAt: new Date().toISOString(),
+    updatedBy: oneLine(operator, 40),
+  };
+}
+
+const BULK_MAX = 200;
+
 /**
- * 1人の記録を保存する（outcome が空なら記録を消す）
- * @param {{ month, storeId, rid, outcome, plan, reason, menu }} input
+ * 1店舗・1ヶ月の記録をまとめて保存する（outcome が空の人は記録を消す）
+ * @param {{ month, storeId, items: Array<{ rid, outcome, plan, reasons, reason, menu }>, onlyNew?: boolean }} input
+ *   onlyNew: すでに記録がある人は変えない（まとめて記録している間に、ほかの人が書いた記録を上書きしない）
+ * @returns {Promise<{ results: Array<{ rid, record }>, skipped: string[] }>} skipped: 変えなかった人の rid
  */
-export async function saveLead(staffCtx, input = {}, operator = '') {
+export async function saveLeads(staffCtx, input = {}, operator = '') {
   const month = String(input.month || '');
   if (!isMonth(month)) throw new AccessError('month (YYYY-MM) が必要です', 400);
   const storeId = String(input.storeId || '');
   if (!storeId || storeId === 'all') throw new AccessError('店舗を選んでください', 400);
+  const items = Array.isArray(input.items) ? input.items.filter((x) => x && typeof x === 'object') : [];
+  if (!items.length) throw new AccessError('記録するお客様がいません', 400);
+  if (items.length > BULK_MAX) throw new AccessError(`一度に記録できるのは ${BULK_MAX}名までです`, 400);
   const ctx = await prepare(staffCtx);
   if (ctx.appCtx.dbError) throw new AccessError(`Supabase に接続できないため記録できません: ${ctx.appCtx.dbError}`, 503);
   resolveSelection(ctx.scope, storeId); // 見られない店舗は AccessError
-  const rid = String(input.rid || '');
   const { firsts } = await newCustomersOf(ctx, { month, storeIds: [storeId], refresh: false });
-  const hit = firsts.find((f) => ridOf(f.r) === rid);
-  if (!hit) throw new AccessError('この月の新規のお客様に見つかりません。画面を更新してください', 404);
+  const byRid = new Map(firsts.map((f) => [ridOf(f.r), f]));
+  const changes = items.map((item) => {
+    const rid = String(item.rid || '');
+    const hit = byRid.get(rid);
+    if (!hit) throw new AccessError('この月の新規のお客様に見つかりません。画面を更新してください', 404);
+    return { rid, key: hit.key, record: recordOf(ctx, storeId, hit, item, operator) };
+  });
 
-  const outcome = input.outcome ? String(input.outcome) : '';
-  let record = null;
-  if (outcome) {
-    if (!Object.prototype.hasOwnProperty.call(OUTCOMES, outcome)) throw new AccessError('契約できたか・できなかったかを選んでください', 400);
-    const plan = outcome === 'contracted' ? oneLine(input.plan, PLAN_MAX) : '';
-    const reasons = outcome === 'lost' ? cleanReasonTags(input.reasons) : [];
-    const reason = outcome === 'lost' ? multiLine(input.reason, REASON_MAX) : '';
-    if (outcome === 'contracted' && !plan) throw new AccessError('契約したプランを選んでください', 400);
-    if (outcome === 'lost' && !reasons.length && !reason) throw new AccessError('契約できなかった理由を選ぶか、メモを入力してください', 400);
-    const { mapping, master, appCtx } = ctx;
-    const merged = mapping.shopsOf(storeId).length > 1;
-    record = {
-      outcome,
-      plan: plan || null,
-      reasons: outcome === 'lost' ? reasons : null,
-      reason: reason || null,
-      menu: oneLine(input.menu, MENU_MAX) || null,
-      receptionId: rid,
-      date: hit.r.date,
-      // 未契約の理由の一覧で SalonOne を呼ばずに出すための写し（お名前は持たない）
-      customerNumber: String(hit.r.customerNumber || ''),
-      staffName: String(hit.r.staffName || ''),
-      sourceName: hit.sourceName || '',
-      channel: resolveChannel(hit.sourceName || '', appCtx.config['salonone.channelMap'] || {}),
-      menus: Array.isArray(hit.r.menus) ? hit.r.menus : [],
-      shopName: merged ? (master.shops.find((sh) => String(sh.id) === String(hit.r.shopId)) || {}).name || null : null,
-      updatedAt: new Date().toISOString(),
-      updatedBy: oneLine(operator, 40),
-    };
-  }
-
-  // 保存の直前に読み直して、この 1人の記録だけを書き換える（ほかの人が同時に書いた記録を消さない）
+  // 保存の直前に読み直して、この人たちの記録だけを書き換える（ほかの人が同時に書いた記録を消さない）
   const doc = (await loadLeadDocs(month, [storeId])).get(storeId);
   const records = { ...doc.records };
-  if (record) records[hit.key] = record;
-  else delete records[hit.key];
-  const { error } = await supabase.from('dash_config').upsert({
-    key: leadsKeyOf(month, storeId),
-    value: { records, updatedAt: new Date().toISOString(), updatedBy: oneLine(operator, 40) },
-  }, { onConflict: 'key' });
-  if (error) throw error;
-  return { rid, record: recordView(record) };
+  const results = [];
+  const skipped = [];
+  for (const { rid, key, record } of changes) {
+    if (input.onlyNew && records[key]) { skipped.push(rid); continue; }
+    if (record) records[key] = record;
+    else delete records[key];
+    results.push({ rid, record: recordView(record) });
+  }
+  if (results.length) {
+    const { error } = await supabase.from('dash_config').upsert({
+      key: leadsKeyOf(month, storeId),
+      value: { records, updatedAt: new Date().toISOString(), updatedBy: oneLine(operator, 40) },
+    }, { onConflict: 'key' });
+    if (error) throw error;
+  }
+  return { results, skipped };
+}
+
+/** 1人の記録を保存する（outcome が空なら記録を消す） */
+export async function saveLead(staffCtx, input = {}, operator = '') {
+  const { results } = await saveLeads(staffCtx, { month: input.month, storeId: input.storeId, items: [input] }, operator);
+  return results[0];
 }
 
 const SPANS = [1, 3, 6, 12];

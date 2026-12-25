@@ -707,3 +707,81 @@ test('今月これからの新規予約: 当月だけ、今日〜月末の新規
     Date.now = realNow;
   }
 });
+
+test('新規台帳をまとめて記録: 選んだ人だけに同じ結果を付け、ほかの人の記録は変えない', async () => {
+  const leads = await import('../api/_lib/salonone/leads.js');
+  const base = { month: PREV, storeId: 'store-1' };
+  const rows = (await leads.buildLeads(null, base)).rows;
+  assert.equal(rows.length, 3);
+  const [a, b, c] = rows.map((r) => r.rid);
+  const lost = (rid, extra = {}) => ({ rid, outcome: 'lost', reasons: ['旅行中'], ...extra });
+  try {
+    await leads.saveLead(null, { ...base, rid: a, outcome: 'contracted', plan: '月2回プラン' }, '佐藤');
+    // onlyNew: 開いている間にほかの人が記録した a は変えず、変えなかったことを返す
+    const r = await leads.saveLeads(null, { ...base, onlyNew: true, items: [lost(a), lost(b, { reason: '来月に再来店' }), { rid: c, outcome: 'contracted', plan: '回数券 6回' }] }, '鈴木');
+    assert.deepEqual(r.skipped, [a]);
+    assert.deepEqual(r.results.map((x) => [x.rid, x.record.outcome, x.record.updatedBy]), [[b, 'lost', '鈴木'], [c, 'contracted', '鈴木']]);
+    let list = await leads.buildLeads(null, base);
+    const rec = (rid) => list.rows.find((x) => x.rid === rid).record;
+    assert.deepEqual([rec(a).outcome, rec(a).updatedBy], ['contracted', '佐藤']);
+    assert.deepEqual([rec(b).reasons, rec(b).reason, rec(c).plan], [['旅行中'], '来月に再来店', '回数券 6回']);
+    assert.equal(list.counts.unrecorded, 0);
+
+    // 1人でも入力がおかしければ、だれの分も保存しない
+    await assert.rejects(leads.saveLeads(null, { ...base, items: [{ rid: b, outcome: '' }, { rid: c, outcome: 'lost', reasons: [] }] }), (e) => e.status === 400 && /理由/.test(e.message));
+    await assert.rejects(leads.saveLeads(null, { ...base, items: [{ rid: b, outcome: '' }, lost('no-such')] }), (e) => e.status === 404);
+    list = await leads.buildLeads(null, base);
+    assert.equal(rec(b).outcome, 'lost');
+    // onlyNew を付けなければ書き換え、outcome が空なら記録を消す
+    await leads.saveLeads(null, { ...base, items: [lost(a), { rid: b, outcome: '' }] }, '高橋');
+    list = await leads.buildLeads(null, base);
+    assert.deepEqual([rec(a).outcome, rec(b), rec(c).outcome], ['lost', null, 'contracted']);
+
+    await assert.rejects(leads.saveLeads(null, { ...base, items: [] }), (e) => e.status === 400);
+    await assert.rejects(leads.saveLeads(null, { ...base, storeId: 'all', items: [lost(a)] }), (e) => e.status === 400 && /店舗/.test(e.message));
+    await assert.rejects(leads.saveLeads(null, { ...base, items: Array.from({ length: 201 }, () => lost(a)) }), (e) => e.status === 400 && /200名/.test(e.message));
+    const TANAKA = { valid: true, staffId: 'st-tanaka', role: 'staff', storeIds: ['store-2'], name: '田中' };
+    await assert.rejects(leads.saveLeads(TANAKA, { ...base, items: [lost(a)] }), (e) => e.status === 403);
+  } finally {
+    await db.from('dash_config').delete().eq('key', leads.leadsKeyOf(PREV, 'store-1'));
+  }
+});
+
+test('まとめに出す新規台帳の人数: 前の月とこの月の、店舗ごとの新規と未記録（新規台帳と同じ数え方）', async () => {
+  const leads = await import('../api/_lib/salonone/leads.js');
+  const of = (s, month) => Object.fromEntries(s.leads.find((m) => m.month === month).stores.map((x) => [x.storeId, [x.total, x.unrecorded]]));
+  try {
+    let s = await summary.buildSummary(null, { month: CURRENT, storeId: 'all' });
+    assert.deepEqual(s.leads.map((m) => m.month), [PREV, CURRENT]);
+    const before = of(s, PREV);
+    const list = await leads.buildLeads(null, { month: PREV, storeId: 'all' });
+    for (const id of ['store-1', 'store-2']) {
+      const rows = list.rows.filter((r) => r.storeId === id);
+      assert.deepEqual(before[id], [rows.length, rows.length], id);
+    }
+    const first = list.rows.find((r) => r.storeId === 'store-1');
+    await leads.saveLead(null, { month: PREV, storeId: 'store-1', rid: first.rid, outcome: 'lost', reasons: ['旅行中'] });
+    s = await summary.buildSummary(null, { month: CURRENT, storeId: 'all' });
+    assert.deepEqual(of(s, PREV)['store-1'], [before['store-1'][0], before['store-1'][0] - 1]);
+    assert.deepEqual(of(s, PREV)['store-2'], before['store-2']);
+    // スタッフには所属店舗の人数だけ
+    const mine = await summary.buildSummary(SATO, { month: CURRENT, storeId: 'all' });
+    assert.deepEqual(mine.leads.map((m) => m.stores.map((x) => x.storeId)), [['store-1'], ['store-1']]);
+  } finally {
+    await db.from('dash_config').delete().eq('key', leads.leadsKeyOf(PREV, 'store-1'));
+  }
+});
+
+test('目標を決める時の参考: 店舗の前月の実績と、スタッフの前月の消化・入金', async () => {
+  const now = await summary.buildSummary(null, { month: CURRENT, storeId: 'all' });
+  const then = await summary.buildSummary(null, { month: PREV, storeId: 'all' });
+  for (const st of now.stores) {
+    const p = then.stores.find((x) => x.storeId === st.storeId);
+    assert.deepEqual([st.prev.consumedSales, st.prev.depositSales, st.prev.newVisits], [p.consumedSales, p.depositSales, p.contract3ch.visits], st.storeId);
+    assert.equal(st.prev.contractRatePct, p.contract3ch.ratePct == null ? null : Math.round(p.contract3ch.ratePct * 10) / 10);
+  }
+  for (const r of now.staff) {
+    const p = then.staff.find((x) => x.key === r.key);
+    assert.deepEqual([r.prevConsumedSales, r.prevDepositSales], p ? [p.metrics.consumedSales, p.metrics.depositSales] : [0, 0], r.key);
+  }
+});

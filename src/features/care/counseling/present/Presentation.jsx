@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { cx } from '../../../../ui/primitives.jsx';
 import Icon from '../../../../ui/Icon.jsx';
 import { useMeasure } from '../../../../ui/charts.jsx';
+import { useOverlay } from '../../../../ui/overlay.js';
 import { Wordmark, Cover, Voice, Concerns, Cause, Approach, Future, Plans, Prices, Benefits, Offers, Summary } from './slides.jsx';
 
 // ============================================================
@@ -111,16 +112,21 @@ export default function Presentation({ startAt = 'cover', ctx, onClose }) {
   const next = useCallback(() => goIndex(index + 1), [goIndex, index]);
   const prev = useCallback(() => goIndex(index - 1), [goIndex, index]);
 
-  // 開いた時: 背面のスクロールと操作を止め（inert）、フォーカスを移す。閉じたら元に戻す
+  // Esc は閉じる。スマホ・タブレットの「戻る」（画面の端を払う）は、進めた分だけ 1枚ずつ戻り、開いたスライドまで来たら閉じる
+  // （説明の途中で端に触れても、画面ごと閉じてしまわないように）
+  const openedAt = useRef(index);
+  useOverlay(true, (why) => {
+    if (why === 'back' && index > openedAt.current) prev();
+    else if (why !== 'escape' || !fullscreenElement()) onClose();
+  });
+
+  // 開いた時: 背面の操作を止め（inert）、フォーカスを移す。閉じたら元に戻す
   useEffect(() => {
     const before = document.activeElement;
-    const overflow = document.body.style.overflow;
     const app = document.getElementById('root');
-    document.body.style.overflow = 'hidden';
     if (app) app.inert = true;
     if (rootRef.current) rootRef.current.focus({ preventScroll: true });
     return () => {
-      document.body.style.overflow = overflow;
       if (app) app.inert = false;
       exitFullscreen().catch(() => {});
       if (before && before.focus) before.focus({ preventScroll: true });
@@ -137,11 +143,10 @@ export default function Presentation({ startAt = 'cover', ctx, onClose }) {
       else if (e.key === 'ArrowLeft' || e.key === 'PageUp') { e.preventDefault(); prev(); }
       else if (e.key === 'Home') { e.preventDefault(); goIndex(0); }
       else if (e.key === 'End') { e.preventDefault(); goIndex(last); }
-      else if (e.key === 'Escape' && !fullscreenElement()) { e.preventDefault(); onClose(); }
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [next, prev, goIndex, last, onClose]);
+  }, [next, prev, goIndex, last]);
 
   // 全画面の切り替え（対応している端末だけボタンを出す）
   useEffect(() => {

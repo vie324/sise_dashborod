@@ -1,10 +1,10 @@
-import { supabase } from './supabase.js';
+import { supabase, selectAll } from './supabase.js';
 import { canAccessStore, allowedStoreIds, isAdminOrOwner } from './auth.js';
 import { resolveStoreId } from './stores.js';
 import { dailyCashSales, AccessError } from './salonone/summary.js';
 import { SalonOneError } from './salonone/client.js';
-import { SALES_CATEGORIES, SALONONE_CASH_CATEGORY, salonOneCashEntryId, isSalonOneCashEntry } from '../../shared/cashbook.js';
-import { isDate, monthOf } from '../../shared/dates.js';
+import { SALES_CATEGORIES, SALONONE_CASH_CATEGORY, UNCLOSED_WINDOW_DAYS, salonOneCashEntryId, isSalonOneCashEntry, unclosedDays } from '../../shared/cashbook.js';
+import { addDays, isDate, monthOf, todayJst } from '../../shared/dates.js';
 
 // ============================================================
 // 出納帳 (cashbook) + 出納帳ログ + 日次締め
@@ -21,29 +21,29 @@ export async function cashbookGet(params, staffCtx) {
     }
   }
 
+  // 締め忘れの日だけ（ホームの「今日やること」・メニューの件数用。記録の中身は返さない）
+  if (params.view === 'unclosed') return cashbookUnclosed(params.store ? [params.store] : scoped);
+
   // 論理削除済み（deleted=true）は返さない。以前は返していたため、削除した記録が
   // 次の同期で復活し、現金残高の計算にも含まれていた。
-  let query = supabase.from('cashbook').select('*').eq('deleted', false).order('date', { ascending: false });
-  if (params.store) query = query.eq('store_id', params.store);
-  else if (scoped !== null) {
-    if (scoped.length === 0) return { entries: [], dailyCloses: [], logs: [], lastUpdated: new Date().toISOString() };
-    query = query.in('store_id', scoped);
-  }
-  if (params.month) {
-    const [y, m] = params.month.split('-').map(Number);
-    const start = `${params.month}-01`;
-    const end = new Date(y, m, 0).toISOString().split('T')[0];
-    query = query.gte('date', start).lte('date', end);
-  }
-
-  const { data, error } = await query;
-  if (error) throw error;
-
+  // 1000件を超えても全部読む（現金残高は全期間の入出金の差し引きなので、古い記録が落ちると残高がずれる）
+  if (!params.store && scoped !== null && scoped.length === 0) return { entries: [], dailyCloses: [], logs: [], lastUpdated: new Date().toISOString() };
+  const inScope = (q) => (params.store ? q.eq('store_id', params.store) : scoped !== null ? q.in('store_id', scoped) : q);
+  const entriesQuery = () => {
+    let q = inScope(supabase.from('cashbook').select('*').eq('deleted', false).order('date', { ascending: false }).order('id'));
+    if (params.month) {
+      const [y, m] = params.month.split('-').map(Number);
+      const start = `${params.month}-01`;
+      const end = new Date(y, m, 0).toISOString().split('T')[0];
+      q = q.gte('date', start).lte('date', end);
+    }
+    return q;
+  };
   // 日次締めデータ
-  let dcQuery = supabase.from('daily_close').select('*').order('date', { ascending: false });
-  if (params.store) dcQuery = dcQuery.eq('store_id', params.store);
-  else if (scoped !== null && scoped.length > 0) dcQuery = dcQuery.in('store_id', scoped);
-  const { data: dcData } = await dcQuery;
+  const closesQuery = () => inScope(supabase.from('daily_close').select('*').order('date', { ascending: false }).order('store_id'));
+
+  const [{ data, error }, { data: dcData }] = await Promise.all([selectAll(entriesQuery), selectAll(closesQuery)]);
+  if (error) throw error;
 
   // ログ
   let logs = [];
@@ -85,13 +85,37 @@ export async function cashbookGet(params, staffCtx) {
   };
 }
 
+/** 締め忘れの日（店舗ごと。storeIds が null なら全店舗） */
+async function cashbookUnclosed(storeIds) {
+  const today = todayJst();
+  if (storeIds && storeIds.length === 0) return { today, stores: [] };
+  const from = addDays(today, -UNCLOSED_WINDOW_DAYS);
+  const inScope = (q) => (storeIds ? q.in('store_id', storeIds) : q);
+  const [c, e] = await Promise.all([
+    selectAll(() => inScope(supabase.from('daily_close').select('date, store_id, locked').gte('date', from)).order('date').order('store_id')),
+    selectAll(() => inScope(supabase.from('cashbook').select('date, store_id').eq('deleted', false).gte('date', from).lt('date', today)).order('date').order('id')),
+  ]);
+  if (c.error) throw c.error;
+  if (e.error) throw e.error;
+  return {
+    today,
+    stores: unclosedDays({
+      today,
+      closes: (c.data || []).map((x) => ({ date: x.date, storeId: x.store_id, locked: x.locked })),
+      entries: (e.data || []).map((x) => ({ date: x.date, store: x.store_id })),
+    }),
+  };
+}
+
 export async function cashbookPost(body, staffCtx) {
   const action = body.action || '';
   switch (action) {
     case 'addEntry':      return cbAddEntry(body.entry || {}, body.operator || '', staffCtx);
     case 'updateEntry':   return cbUpdateEntry(body.entryId, body.updates || {}, body.operator || '', staffCtx);
     case 'deleteEntry':   return cbDeleteEntry(body.entryId, body.operator || '', staffCtx);
+    case 'restoreEntry':  return cbRestoreEntry(body.entryId, body.operator || '', staffCtx);
     case 'dailyClose':    return cbDailyClose(body, staffCtx);
+    case 'reopenDay':     return cbReopenDay(body, staffCtx);
     case 'importSalonOneCash': return cbImportSalonOneCash(body, staffCtx);
     case 'getDailyCloses':
       if (body.store && !canAccessStore(staffCtx, body.store)) return { error: 'この店舗にアクセスする権限がありません' };
@@ -210,6 +234,14 @@ async function cbUpdateEntry(entryId, updates, operator, staffCtx) {
     dbUpdates.store_id = await resolveStoreId(updates.store);
   }
 
+  // 移動先の日（店舗）が締め済みなら、締めた後の残高が変わってしまうので移さない
+  const to = { date: dbUpdates.date ?? before.date, store: dbUpdates.store_id ?? before.store_id };
+  if (to.date !== before.date || to.store !== before.store_id) {
+    const { data: toClose } = await supabase.from('daily_close')
+      .select('locked').eq('date', to.date).eq('store_id', to.store).maybeSingle();
+    if (toClose && toClose.locked) return { error: '移動先の日は締め済みです', closed: true };
+  }
+
   const { error } = await supabase.from('cashbook').update(dbUpdates).eq('id', entryId);
   if (error) throw error;
 
@@ -239,6 +271,30 @@ async function cbDeleteEntry(entryId, operator, staffCtx) {
   return { success: true };
 }
 
+/** 削除した記録を戻す（削除は論理削除なので、同じ記録のまま戻る） */
+async function cbRestoreEntry(entryId, operator, staffCtx) {
+  if (!entryId) return { error: 'entryIdが必要です' };
+
+  const { data: before } = await supabase.from('cashbook').select('*').eq('id', entryId).single();
+  if (!before) return { error: 'エントリが見つかりません' };
+
+  if (!canAccessStore(staffCtx, before.store_id)) {
+    return { error: 'この店舗のエントリを戻す権限がありません' };
+  }
+  if (!before.deleted) return { success: true }; // もう戻っている（SalonOne の取り込みで入り直した など）
+
+  const { data: dc } = await supabase.from('daily_close')
+    .select('locked').eq('date', before.date).eq('store_id', before.store_id).maybeSingle();
+  if (dc && dc.locked) return { error: 'この日は締め済みです', closed: true };
+
+  const { error } = await supabase.from('cashbook')
+    .update({ deleted: false, updated_by: operator }).eq('id', entryId);
+  if (error) throw error;
+
+  await cbLog('restore', entryId, before.store_id, operator, null, { ...before, deleted: false });
+  return { success: true };
+}
+
 async function cbDailyClose(body, staffCtx) {
   const { date, storeId, safeBalance, pettyCashBalance, registerBalance, closedBy, notes } = body;
   if (!date || !storeId) return { error: '日付と店舗IDが必要です' };
@@ -265,6 +321,28 @@ async function cbDailyClose(body, staffCtx) {
   if (error) throw error;
 
   await cbLog('dailyClose', `close_${canonicalStoreId}_${date}`, canonicalStoreId, closedBy || '', null, closeRow);
+  return { success: true };
+}
+
+/**
+ * 日次締めを取り消す（数え間違い・記帳もれに後から気づいた時）。
+ * 締めた日を守る仕組みなので、管理者・オーナーだけができ、締めた時の残高と一緒に操作ログへ残す
+ */
+async function cbReopenDay(body, staffCtx) {
+  const { date, storeId } = body;
+  if (!date || !storeId) return { error: '日付と店舗IDが必要です' };
+  if (!isAdminOrOwner(staffCtx)) return { error: '日次締めの取り消しは、管理者・オーナーだけができます' };
+
+  const canonicalStoreId = await resolveStoreId(storeId);
+  const { data: before } = await supabase.from('daily_close').select('*')
+    .eq('date', date).eq('store_id', canonicalStoreId).maybeSingle();
+  if (!before || !before.locked) return { error: 'この日は締められていません' };
+
+  const { error } = await supabase.from('daily_close').update({ locked: false })
+    .eq('date', date).eq('store_id', canonicalStoreId);
+  if (error) throw error;
+
+  await cbLog('reopenDay', `close_${canonicalStoreId}_${date}`, canonicalStoreId, body.operator || '', before, null);
   return { success: true };
 }
 
@@ -365,9 +443,10 @@ async function cbImportSalonOneCash(body, staffCtx) {
 }
 
 async function cbGetDailyCloses(store) {
-  let query = supabase.from('daily_close').select('*').order('date', { ascending: false });
-  if (store) query = query.eq('store_id', store);
-  const { data, error } = await query;
+  const { data, error } = await selectAll(() => {
+    const query = supabase.from('daily_close').select('*').order('date', { ascending: false }).order('store_id');
+    return store ? query.eq('store_id', store) : query;
+  });
   if (error) throw error;
   return {
     dailyCloses: (data || []).map(d => ({

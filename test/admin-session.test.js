@@ -124,3 +124,16 @@ test('管理者ログイン: 5回まちがえると 1分は試せない（正し
     Date.now = realNow;
   }
 });
+
+test('セッションの確認: 「ログインしたままにする」端末かを返す（画面は、そうでない共用の端末に数字を残さない）', async () => {
+  const state = async (headers) => {
+    const res = fakeRes();
+    await dbHandler({ method: 'GET', query: { table: 'auth' }, headers: {}, ...headers }, res);
+    return res.body;
+  };
+  assert.deepEqual([(await state(reqWith(tokenOf(cookieOf(await login(true)))))).remember], [true]);
+  const shared = await state(reqWith(tokenOf(cookieOf(await login(false)))));
+  assert.deepEqual([shared.authenticated, shared.remember], [true, false]);
+  const none = await state({});
+  assert.deepEqual([none.authenticated, none.remember], [false, false]);
+});

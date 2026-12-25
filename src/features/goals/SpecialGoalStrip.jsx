@@ -23,11 +23,6 @@ function nowValue(goal, summary) {
   return forecastMonthEnd(actual, p.elapsed, p.total);
 }
 
-function openSpecialGoals() {
-  try { localStorage.setItem('sise_goals_tab', 'special'); } catch (_) { /* noop */ }
-  navigate('/goals');
-}
-
 export default function SpecialGoalStrip({ summary }) {
   const { today, storeName } = useApp();
   const res = useSpecialGoals();
@@ -45,7 +40,7 @@ export default function SpecialGoalStrip({ summary }) {
         const format = METRIC_FORMAT[g.metric];
         const now = live ? nowValue(g, summary) : null;
         return (
-          <button key={g.id} type="button" onClick={openSpecialGoals}
+          <button key={g.id} type="button" onClick={() => navigate('/goals?tab=special')}
             className="flex w-full items-center gap-3 rounded-2xl border border-gold-200 bg-gold-50/70 px-3.5 py-3 text-left transition-colors hover:border-gold-300 dark:border-gold-500/25 dark:bg-gold-500/10">
             <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-gold-100 text-gold-700 dark:bg-gold-500/20 dark:text-gold-200"><Icon name="trophy" size={18} /></span>
             <span className="min-w-0 flex-1">

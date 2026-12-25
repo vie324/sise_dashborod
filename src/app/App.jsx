@@ -1,14 +1,16 @@
 import { Suspense, lazy, useEffect, useState } from 'react';
 import Shell from './Shell.jsx';
+import ErrorBoundary from './ErrorBoundary.jsx';
 import { useRoute, basePath } from './router.js';
-import { AppProvider } from './state.jsx';
+import { AppProvider, useApp } from './state.jsx';
 import { NAV } from './nav.js';
-import { Toaster, ConfirmHost, showToast } from '../ui/feedback.jsx';
+import { clearDevice } from './logout.js';
+import { Toaster, ConfirmHost } from '../ui/feedback.jsx';
 import { Button, Input, Banner, Skeleton } from '../ui/primitives.jsx';
 import Icon from '../ui/Icon.jsx';
 import { currentAccess, applyServerAccess } from '../lib/access.js';
 import { dbGet, dbPost, onAuthError } from '../lib/api.js';
-import { refreshSalonOne, invalidate } from '../lib/hooks.js';
+import { keepOnDevice, resumeFromDevice } from '../lib/hooks.js';
 
 import HomePage from '../features/home/HomePage.jsx';
 import IncentivesPage from '../features/incentives/IncentivesPage.jsx';
@@ -17,10 +19,24 @@ import SalesPage from '../features/sales/SalesPage.jsx';
 import LeadsPage from '../features/leads/LeadsPage.jsx';
 
 // 出納帳・施術ツール・設定は開いた時に読み込む（最初の表示を軽くする）
-const CashbookPage = lazy(() => import('../features/cashbook/CashbookPage.jsx'));
+const loadCashbook = () => import('../features/cashbook/CashbookPage.jsx');
+const loadMandala = () => import('../features/mandala/MandalaPage.jsx');
+const CashbookPage = lazy(loadCashbook);
 const CarePage = lazy(() => import('../features/care/CarePage.jsx'));
 const SettingsPage = lazy(() => import('../features/settings/SettingsPage.jsx'));
-const MandalaPage = lazy(() => import('../features/mandala/MandalaPage.jsx'));
+const MandalaPage = lazy(loadMandala);
+
+/** 毎日開く画面は、手の空いた時に先に読んでおく（開いた時に待たせない。通信量を抑える設定の端末では読まない） */
+function usePrefetchPages() {
+  useEffect(() => {
+    const save = navigator.connection && navigator.connection.saveData;
+    if (save) return undefined;
+    const timer = setTimeout(() => {
+      for (const load of [loadCashbook, loadMandala]) load().catch(() => { /* 開いた時に読み直す */ });
+    }, 5000);
+    return () => clearTimeout(timer);
+  }, []);
+}
 
 function PageLoading() {
   return (
@@ -39,7 +55,6 @@ const PAGES = {
   '/sales': SalesPage,
   '/leads': LeadsPage,
   '/cashbook': CashbookPage,
-  '/care': CarePage,
   '/settings': SettingsPage,
   '/mandala': MandalaPage,
 };
@@ -108,7 +123,7 @@ function AdminLogin({ onSuccess }) {
         rememberHint="30日間パスワードを聞きません（使うたびに延びます）。共用の端末ではチェックを外してください"
         onSubmit={async (password, remember) => {
           const r = await dbPost('auth', { action: 'login', password, remember });
-          if (r && r.success) { onSuccess(); return null; }
+          if (r && r.success) { onSuccess(remember); return null; }
           return (r && r.error) || 'ログインに失敗しました';
         }} />
     </GateLayout>
@@ -138,6 +153,17 @@ function isStaffUnlocked(staffId) {
     }
   } catch (_) { /* noop */ }
   return false;
+}
+
+/** 「しばらく聞かない」を選んだ端末か（端末に数字を残してよいか） */
+function isStaffRemembered(staffId) {
+  if (!currentAccess.hasPassword) return true;
+  try {
+    const saved = JSON.parse(localStorage.getItem(STAFF_UNLOCK_KEY) || 'null');
+    return !!saved && saved.staffId === staffId && Number(saved.until) > Date.now();
+  } catch (_) {
+    return false;
+  }
 }
 
 function StaffPasswordLock({ onUnlock }) {
@@ -200,98 +226,141 @@ function NoAccess() {
   );
 }
 
+/**
+ * 施術ツールは、ほかの画面を見て戻っても中身（撮った写真・書きかけのレポート）を残す。
+ * 裏にある間はカメラと自動の読み直しを止める。日付が変わったら捨てる（日付の欄と前の日のお客様を残さないため）
+ */
+function KeptCare({ active, path }) {
+  const { today } = useApp();
+  const [day, setDay] = useState('');
+  useEffect(() => { if (active) setDay(today); }, [active, today]);
+  if (!active && day !== today) return null;
+  return (
+    <div hidden={!active} className={active ? 'animate-page-in' : undefined}>
+      <ErrorBoundary resetKey={active ? path : ''}>
+        <Suspense fallback={<PageLoading />}><CarePage active={active} /></Suspense>
+      </ErrorBoundary>
+    </div>
+  );
+}
+
 // ------------------------------------------------------------
 // アプリ本体
 // ------------------------------------------------------------
 function Main({ adminSession }) {
   const path = useRoute();
   const base = basePath(path);
+  const care = base === '/care';
   const Page = PAGES[base] || HomePage;
   const navItem = NAV.find((n) => n.path === base) || NAV[0];
   const allowed = !navItem.show || navItem.show();
-  const [refreshing, setRefreshing] = useState(false);
-
-  const onRefresh = () => {
-    setRefreshing(true);
-    refreshSalonOne();
-    invalidate('stores:');
-    invalidate('staff:');
-    invalidate('goals:');
-    invalidate('mandala:');
-    // 出納帳など独自に同期している画面にも知らせる
-    window.dispatchEvent(new Event('sise:refresh'));
-    showToast('最新のデータを取得しています', 'info', 1800);
-    setTimeout(() => setRefreshing(false), 1200);
-  };
+  usePrefetchPages();
 
   useEffect(() => {
     document.title = `${navItem.label} | si'se ダッシュボード`;
   }, [navItem.label]);
 
   return (
-    <Shell path={path} title={navItem.label} onRefresh={onRefresh} refreshing={refreshing} adminSession={adminSession}>
+    <Shell path={path} title={navItem.label} adminSession={adminSession}>
+      <KeptCare active={care && allowed} path={path} />
       {/* 画面を切り替えた時だけ、ふわっと出す（画面の中の階層の移動は各画面に任せる） */}
-      <div key={base} className="animate-page-in">
-        <Suspense fallback={<PageLoading />}>
-          {allowed ? <Page path={path} /> : <NoAccess />}
-        </Suspense>
-      </div>
+      {care && allowed ? null : (
+        <div key={base} className="animate-page-in">
+          <ErrorBoundary resetKey={path}>
+            <Suspense fallback={<PageLoading />}>
+              {allowed ? <Page path={path} /> : <NoAccess />}
+            </Suspense>
+          </ErrorBoundary>
+        </div>
+      )}
     </Shell>
   );
 }
 
+// ------------------------------------------------------------
+// 起動
+// ------------------------------------------------------------
+// この端末に同じ人の前回の数字が残っていれば、サーバーの応答を待たずに先に見せ、裏で権限と数字を確かめる。
+// 「ログインしたままにする」「しばらく聞かない」を外した共用の端末には残していないので、応答を待ってから見せる
+const ownerId = currentAccess ? `staff:${currentAccess.staffId}` : 'admin';
+const accessOf = (a) => (a ? { role: a.role, name: a.name, storeIds: [...a.storeIds].sort() } : null);
+const resumed = (() => {
+  if (currentAccess && (currentAccess.invalid || !isStaffUnlocked(currentAccess.staffId) && currentAccess.hasPassword)) return false;
+  const saved = resumeFromDevice(ownerId);
+  if (!saved) return false;
+  applyServerAccess(saved.access);
+  return true;
+})();
+
 export default function App() {
-  const [auth, setAuth] = useState(() => ({ loading: !currentAccess, requiresAuth: false, authenticated: false }));
+  const [auth, setAuth] = useState(() => ({ loading: !currentAccess && !resumed, requiresAuth: false, authenticated: resumed && !currentAccess, remember: false }));
   const [unlocked, setUnlocked] = useState(() => !currentAccess || !currentAccess.hasPassword || isStaffUnlocked(currentAccess.staffId));
   const [invalidReason, setInvalidReason] = useState(currentAccess && currentAccess.invalid ? 'token_invalid' : '');
   // スタッフURL: サーバーに今の権限を聞いてから表示する（無効な URL はここで 401 になり案内を出す）
-  const [checkingStaff, setCheckingStaff] = useState(() => !!currentAccess && !currentAccess.invalid);
+  const [checkingStaff, setCheckingStaff] = useState(() => !!currentAccess && !currentAccess.invalid && !resumed);
+  // サーバーで権限を確かめられたか（確かめてから、数字を端末に残し始める）
+  const [verified, setVerified] = useState(false);
+  // 前回と権限（ロール・店舗）が変わっていた時に、画面を作り直すための番号
+  const [accessVersion, setAccessVersion] = useState(0);
 
   useEffect(() => {
-    if (!currentAccess || currentAccess.invalid) return undefined;
     let cancelled = false;
+    if (currentAccess && currentAccess.invalid) return undefined;
     dbGet('auth').then((r) => {
       if (cancelled) return;
-      if (r && r.staff) applyServerAccess(r.staff);
-      setCheckingStaff(false);
-    });
-    return () => { cancelled = true; };
-  }, []);
-
-  useEffect(() => {
-    if (currentAccess) return undefined;
-    let cancelled = false;
-    dbGet('auth').then((r) => {
-      if (cancelled) return;
-      setAuth({ loading: false, requiresAuth: !!(r && r.requiresAuth), authenticated: !!(r && r.authenticated) });
+      if (currentAccess) {
+        if (r && r.staff) {
+          const before = JSON.stringify(accessOf(currentAccess));
+          applyServerAccess(r.staff);
+          if (resumed && JSON.stringify(accessOf(currentAccess)) !== before) {
+            clearDevice();
+            setAccessVersion((v) => v + 1);
+          }
+          setVerified(true);
+        }
+        setCheckingStaff(false);
+        return;
+      }
+      // 通信できない時は、残っている前回の数字を見せたままにする
+      if (resumed && (!r || r.error)) return;
+      const ok = !!(r && !r.error && (!r.requiresAuth || r.authenticated));
+      setAuth({ loading: false, requiresAuth: !!(r && r.requiresAuth), authenticated: !!(r && r.authenticated), remember: !!(r && (r.remember || !r.requiresAuth)) });
+      setVerified(ok);
     });
     return () => { cancelled = true; };
   }, []);
 
   // API が 401 を返したら（セッション切れ・URL失効）ログイン画面へ
   useEffect(() => onAuthError((body) => {
-    if (body && body.requiresAdminLogin) setAuth((a) => ({ ...a, requiresAuth: true, authenticated: false }));
+    if (body && body.requiresAdminLogin) setAuth((a) => ({ ...a, loading: false, requiresAuth: true, authenticated: false }));
     else if (currentAccess && body && typeof body.error === 'string' && body.error.startsWith('認証エラー')) setInvalidReason(body.error.replace('認証エラー: ', ''));
   }), []);
 
+  const needsLogin = !currentAccess && !auth.loading && auth.requiresAuth && !auth.authenticated;
+  const canShow = !invalidReason && !needsLogin && !checkingStaff && !auth.loading && unlocked;
+
+  // 権限を確かめられたら、読んだ数字を端末に残し始める。ログインが要る・URLが使えない時は残したものを消す
+  useEffect(() => {
+    if (invalidReason || needsLogin) clearDevice();
+    else if (canShow && verified) keepOnDevice({ owner: ownerId, access: accessOf(currentAccess), persistent: currentAccess ? isStaffRemembered(currentAccess.staffId) : auth.remember });
+  }, [invalidReason, needsLogin, canShow, verified, auth.remember, accessVersion]);
+
   let content;
   if (invalidReason) content = <InvalidAccess reason={invalidReason} />;
-  else if (checkingStaff) content = <div className="flex min-h-screen items-center justify-center text-sm text-muted">読み込み中…</div>;
-  else if (currentAccess && !unlocked) content = <StaffPasswordLock onUnlock={() => setUnlocked(true)} />;
-  else if (!currentAccess && auth.loading) content = <div className="flex min-h-screen items-center justify-center text-sm text-muted">読み込み中…</div>;
-  else if (!currentAccess && auth.requiresAuth && !auth.authenticated) content = <AdminLogin onSuccess={() => setAuth((a) => ({ ...a, authenticated: true }))} />;
+  else if (checkingStaff || auth.loading) content = <div className="flex min-h-screen items-center justify-center text-sm text-muted">読み込み中…</div>;
+  else if (!unlocked) content = <StaffPasswordLock onUnlock={() => setUnlocked(true)} />;
+  else if (needsLogin) content = <AdminLogin onSuccess={(remember) => { setAuth((a) => ({ ...a, authenticated: true, remember })); setVerified(true); }} />;
   else content = (
-    <AppProvider>
+    <AppProvider key={accessVersion}>
       <Main adminSession={auth} />
     </AppProvider>
   );
 
   return (
-    <>
+    <ErrorBoundary>
       {content}
       <Toaster />
       <ConfirmHost />
-    </>
+    </ErrorBoundary>
   );
 }
-

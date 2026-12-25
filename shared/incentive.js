@@ -8,6 +8,7 @@
 
 import { INCENTIVE_RULES } from './incentive-rules.js';
 import { addMonths, monthsBetween, formatMonthJa } from './dates.js';
+import { toCsv } from './csv.js';
 
 const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
 const sumKeys = (obj, keys) => keys.reduce((s, k) => s + num(obj && obj[k]), 0);
@@ -370,13 +371,6 @@ export function summarizeIncentive(res) {
 // ------------------------------------------------------------
 // 支給一覧の CSV（給与の計算用。Excel で開けるよう BOM 付き）
 // ------------------------------------------------------------
-const csvCell = (v) => {
-  if (v == null) return '';
-  let s = String(v);
-  // 数式として解釈されないように（=・+・-・@ で始まる文字列）
-  if (typeof v === 'string' && /^[=+\-@]/.test(s)) s = `'${s}`;
-  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
-};
 const round1 = (v) => (v == null || !Number.isFinite(Number(v)) ? null : Math.round(Number(v) * 10) / 10);
 
 /**
@@ -408,7 +402,7 @@ export function incentiveCsv(rows, { periodLabel = '', status = '' } = {}) {
       ]);
     }
   }
-  return `﻿${lines.map((row) => row.map(csvCell).join(',')).join('\r\n')}\r\n`;
+  return toCsv(lines);
 }
 
 /** 支給期間内の各月の結果を合算する（存在しない月は 0 扱い） */

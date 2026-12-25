@@ -159,9 +159,28 @@
   :where(.data-table .num-cell) {
     @apply text-right num whitespace-nowrap;
   }
+  /* relative: 中の sr-only（絶対配置）が、画面の外へはみ出して横スクロールを作らないように */
   .scroll-x {
-    @apply overflow-x-auto;
+    @apply relative overflow-x-auto;
     -webkit-overflow-scrolling: touch;
+  }
+  /* 横に長い表で、左端の列（名前）を固定する。右へ送っても誰の行か分かるように。
+     罫線は separate にする（collapse だと、固定した列の下の線が消える） */
+  .sticky-first {
+    border-collapse: separate;
+    border-spacing: 0;
+  }
+  .sticky-first :is(th, td):first-child {
+    position: sticky;
+    left: 0;
+    z-index: 1;
+    box-shadow: 1px 0 0 rgb(var(--line));
+  }
+  .sticky-first td:first-child {
+    background-color: rgb(var(--surface));
+  }
+  .sticky-first :is(tr:hover, .is-total) > td:first-child {
+    background-color: rgb(var(--surface-2));
   }
   /* グリッドの子要素は中身（横に長い表など）より狭くなれるようにする。
      既定の min-width:auto だと列が中身に合わせて広がり、スマホで横にはみ出す */
@@ -173,6 +192,21 @@
   }
   .safe-top {
     padding-top: env(safe-area-inset-top);
+  }
+  /* お知らせ（ui/feedback.jsx）。スマホでシートを開いている間は、下の保存ボタンを隠さないように上に出す */
+  .toaster {
+    bottom: calc(84px + env(safe-area-inset-bottom));
+  }
+  html[data-overlay] .toaster {
+    bottom: auto;
+    top: calc(10px + env(safe-area-inset-top));
+  }
+  @media (min-width: 1024px) {
+    .toaster,
+    html[data-overlay] .toaster {
+      top: auto;
+      bottom: 1.5rem;
+    }
   }
   /* ホームのミッションから飛んできたカードを一瞬だけ強調する */
   .focus-flash {

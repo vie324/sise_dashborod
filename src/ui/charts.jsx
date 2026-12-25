@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import Icon from './Icon.jsx';
 import { cx } from './primitives.jsx';
+import { niceTicks } from '../lib/number.js';
 
 // ============================================================
 // 軽量チャート（SVG）
@@ -28,18 +30,6 @@ export function useMeasure() {
     return () => ro.disconnect();
   }, []);
   return [ref, width];
-}
-
-/** 0 から始まるきりのいい目盛り */
-export function niceTicks(maxValue, count = 4) {
-  const max = Math.max(1, maxValue);
-  const rough = max / count;
-  const pow = 10 ** Math.floor(Math.log10(rough));
-  const step = [1, 2, 2.5, 5, 10].map((m) => m * pow).find((s) => s >= rough) || pow * 10;
-  const ticks = [];
-  for (let v = 0; v <= max + step * 0.0001; v += step) ticks.push(Math.round(v));
-  if (ticks[ticks.length - 1] < max) ticks.push(ticks[ticks.length - 1] + step);
-  return ticks;
 }
 
 function Tooltip({ x, y, width, children }) {
@@ -179,8 +169,10 @@ export function CumulativeChart({ days, daily, elapsed, target, forecast, refLin
  * @param {Array<{key:string,label:string,value:number,sub?:string}>} data
  * @param {string} [highlightKey]   強調する棒（それ以外は淡色）
  * @param {number} [target]         水平の目標線
+ * @param {(key:string) => void} [onSelect] 棒を選べるようにする（押す・← → で選ぶ。選んだ棒の数字は、呼ぶ側がグラフの下に出す）。
+ *   選んだ棒は highlightKey に渡す
  */
-export function ColumnChart({ data, highlightKey, target, targetLabel = '目標', format = String, height = 200, ariaLabel, labelEvery = 1 }) {
+export function ColumnChart({ data, highlightKey, target, targetLabel = '目標', format = String, height = 200, ariaLabel, labelEvery = 1, onSelect }) {
   const [ref, width] = useMeasure();
   const [hover, setHover] = useState(null);
   const pad = { top: 16, right: 8, bottom: 24, left: 44 };
@@ -193,22 +185,33 @@ export function ColumnChart({ data, highlightKey, target, targetLabel = '目標'
   const barW = Math.max(3, Math.min(24, band * 0.62));
   const y = (v) => pad.top + innerH - (Math.max(0, v) / yMax) * innerH;
   const r = Math.min(4, barW / 2);
+  const selected = data.findIndex((d) => d.key === highlightKey);
+  // 日ごとのグラフは、選んだ日以外の形も読めるように、あまり淡くしない
+  const rest = data.length > 14 ? 0.5 : 0.35;
 
-  const barPath = (cx, v) => {
+  const barPath = (mid, v) => {
     const top = y(v);
     const base = y(0);
     const h = base - top;
     if (h <= 0.5) return '';
     const rr = Math.min(r, h);
-    const l = cx - barW / 2;
-    const rt = cx + barW / 2;
+    const l = mid - barW / 2;
+    const rt = mid + barW / 2;
     return `M${l},${base} L${l},${top + rr} Q${l},${top} ${l + rr},${top} L${rt - rr},${top} Q${rt},${top} ${rt},${top + rr} L${rt},${base} Z`;
+  };
+  const onKeyDown = (e) => {
+    const to = { ArrowLeft: Math.max(0, (selected < 0 ? data.length : selected) - 1), ArrowRight: Math.min(data.length - 1, selected + 1), Home: 0, End: data.length - 1 }[e.key];
+    if (to === undefined || !data[to]) return;
+    e.preventDefault();
+    setHover(null);
+    onSelect(data[to].key);
   };
 
   return (
     <div ref={ref} className="relative w-full select-none" style={{ height }}>
       {width > 0 ? (
-        <svg width={width} height={height} role="img" aria-label={ariaLabel} onPointerLeave={() => setHover(null)}>
+        <svg width={width} height={height} role="img" aria-label={onSelect ? `${ariaLabel}（← → で選べます）` : ariaLabel} onPointerLeave={() => setHover(null)}
+          tabIndex={onSelect ? 0 : undefined} onKeyDown={onSelect ? onKeyDown : undefined} className={onSelect ? 'rounded-lg' : undefined}>
           {ticks.map((t) => (
             <g key={t}>
               <line x1={pad.left} x2={width - pad.right} y1={y(t)} y2={y(t)} stroke={t === 0 ? 'var(--chart-axis)' : 'var(--chart-grid)'} strokeWidth="1" />
@@ -222,17 +225,19 @@ export function ColumnChart({ data, highlightKey, target, targetLabel = '目標'
             </g>
           ) : null}
           {data.map((d, i) => {
-            const cx = pad.left + band * i + band / 2;
-            const emphasized = !highlightKey || d.key === highlightKey;
-            const isHover = hover === i;
+            const mid = pad.left + band * i + band / 2;
+            const on = i === selected;
+            // 選んだ棒の近くの目盛りの文字は、選んだ棒の文字と重なるので出さない
+            const labeled = on || ((i % labelEvery === 0 || i === data.length - 1) && !(onSelect && labelEvery > 1 && selected >= 0 && Math.abs(i - selected) * band < 18));
             return (
               <g key={d.key}>
-                <path d={barPath(cx, d.value || 0)} fill={emphasized ? 'var(--chart-sales)' : 'var(--chart-sales)'} fillOpacity={isHover ? 1 : emphasized ? 0.95 : 0.35} />
-                {i % labelEvery === 0 || i === data.length - 1 ? (
-                  <text x={cx} y={height - 6} textAnchor="middle" className="fill-[rgb(var(--muted))] text-[10px]">{d.label}</text>
+                <path d={barPath(mid, d.value || 0)} fill="var(--chart-sales)" fillOpacity={hover === i ? 1 : !highlightKey || on ? 0.95 : rest} />
+                {labeled ? (
+                  <text x={mid} y={height - 6} textAnchor="middle" className={cx('text-[10px]', on && onSelect ? 'fill-[rgb(var(--ink))] font-bold' : 'fill-[rgb(var(--muted))]')}>{d.label}</text>
                 ) : null}
-                <rect x={cx - band / 2} y={pad.top} width={band} height={innerH} fill="transparent"
-                  onPointerEnter={() => setHover(i)} onPointerDown={() => setHover(i)} />
+                <rect x={mid - band / 2} y={0} width={band} height={height} fill="transparent" style={onSelect ? { cursor: 'pointer' } : undefined}
+                  onPointerEnter={(e) => { if (!onSelect || e.pointerType === 'mouse') setHover(i); }} onPointerDown={() => { if (!onSelect) setHover(i); }}
+                  onClick={onSelect ? () => { setHover(null); onSelect(d.key); } : undefined} />
               </g>
             );
           })}
@@ -240,9 +245,9 @@ export function ColumnChart({ data, highlightKey, target, targetLabel = '目標'
       ) : null}
       {hover != null && data[hover] && width > 0 ? (
         <Tooltip x={pad.left + band * hover + band / 2} y={y(data[hover].value || 0) - 8} width={width}>
-          <div className="font-semibold text-ink-2">{data[hover].label}</div>
-          <div className="mt-0.5 text-[13px] font-bold num">{format(data[hover].value || 0)}</div>
-          {data[hover].sub ? <div className="text-muted">{data[hover].sub}</div> : null}
+          <div className="whitespace-nowrap font-semibold text-ink-2">{data[hover].title || data[hover].label}</div>
+          <div className="mt-0.5 text-[13px] font-bold num">{data[hover].text || format(data[hover].value || 0)}</div>
+          {data[hover].sub ? <div className="whitespace-nowrap text-muted">{data[hover].sub}</div> : null}
         </Tooltip>
       ) : null}
     </div>
@@ -252,25 +257,39 @@ export function ColumnChart({ data, highlightKey, target, targetLabel = '目標'
 // ------------------------------------------------------------
 // 横棒リスト（カテゴリの大小比較）
 // ------------------------------------------------------------
-export function BarList({ items, format = String, max, emptyText = 'データがありません' }) {
+/**
+ * @param {(item) => void} [onSelect] 行を押した時（その項目だけに絞り込む など）。選んでいる行は selected（key）で示す
+ */
+export function BarList({ items, format = String, max, emptyText = 'データがありません', onSelect, selected }) {
   const top = max || Math.max(1, ...items.map((i) => i.value || 0));
   if (!items.length) return <p className="py-4 text-center text-xs text-muted">{emptyText}</p>;
   return (
-    <ul className="space-y-2.5">
-      {items.map((it) => (
-        <li key={it.key || it.label}>
-          <div className="mb-1 flex items-baseline justify-between gap-2 text-[13px]">
-            <span className="min-w-0 truncate text-ink">{it.label}</span>
-            <span className="shrink-0 font-semibold text-ink num">
-              {format(it.value)}
-              {it.sub ? <span className="ml-1.5 text-xs font-medium text-muted">{it.sub}</span> : null}
+    <ul className={onSelect ? 'space-y-1' : 'space-y-2.5'}>
+      {items.map((it) => {
+        const on = !!selected && selected === it.key;
+        const body = (
+          <>
+            <span className="mb-1 flex items-baseline justify-between gap-2 text-[13px]">
+              <span className="flex min-w-0 items-center gap-1 text-ink">{on ? <Icon name="check" size={13} className="shrink-0 text-brand-600 dark:text-brand-300" /> : null}<span className="truncate">{it.label}</span></span>
+              <span className="shrink-0 font-semibold text-ink num">
+                {format(it.value)}
+                {it.sub ? <span className="ml-1.5 text-xs font-medium text-muted">{it.sub}</span> : null}
+              </span>
             </span>
-          </div>
-          <div className="h-2 w-full overflow-hidden rounded-full bg-surface-3">
-            <div className="h-full rounded-full" style={{ width: `${Math.max(0, Math.min(1, (it.value || 0) / top)) * 100}%`, background: it.color || 'var(--chart-sales)' }} />
-          </div>
-        </li>
-      ))}
+            <span className="block h-2 w-full overflow-hidden rounded-full bg-surface-3">
+              <span className="block h-full rounded-full" style={{ width: `${Math.max(0, Math.min(1, (it.value || 0) / top)) * 100}%`, background: it.color || 'var(--chart-sales)' }} />
+            </span>
+          </>
+        );
+        return (
+          <li key={it.key || it.label}>
+            {onSelect ? (
+              <button type="button" onClick={() => onSelect(it)} aria-pressed={on}
+                className={cx('-mx-2 block w-[calc(100%+1rem)] rounded-lg px-2 py-1.5 text-left transition-colors hover:bg-surface-2', on ? 'bg-surface-2' : '')}>{body}</button>
+            ) : body}
+          </li>
+        );
+      })}
     </ul>
   );
 }

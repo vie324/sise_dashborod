@@ -105,7 +105,7 @@ export function useMySales() {
   const thisMonth = monthOf(today);
   const enabled = !!currentAccess;
   const summary = useSummary(enabled ? thisMonth : null, storeId);
-  const trend = useTrend(enabled && summary.data ? thisMonth : null, storeId, 6);
+  const trend = useTrend(enabled ? thisMonth : null, storeId, 6, { enabled: summary.ready });
   const me = summary.shown && summary.shown.me;
   if (!me) return { linked: false, loading: enabled && summary.loading };
   const row = trend.shown && trend.shown.staff ? trend.shown.staff.find((r) => r.key === me.key) : null;

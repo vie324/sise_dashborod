@@ -20,3 +20,18 @@ if (!supabaseConfigured) {
 export const supabase = devMock || createClient(supabaseUrl || 'http://127.0.0.1:54321', supabaseServiceKey || 'unconfigured', {
   auth: { persistSession: false }
 });
+
+/**
+ * 条件に合う行を最後まで読む。Supabase は 1回の取得で返す行数に上限があり（既定 1000行）、
+ * 超えた分は何も言わずに落ちるため、増え続ける表（出納帳・日次締め など）はこれで読む。
+ * @param {() => object} build 並び順まで決めた問い合わせを作る（ページごとに作り直す。順番が変わらないよう一意の列まで並べる）
+ */
+export async function selectAll(build, { page = 1000 } = {}) {
+  const rows = [];
+  for (let from = 0; ; from += page) {
+    const { data, error } = await build().range(from, from + page - 1);
+    if (error) return { data: null, error };
+    rows.push(...(data || []));
+    if (!data || data.length < page) return { data: rows, error: null };
+  }
+}

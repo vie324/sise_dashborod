@@ -130,6 +130,7 @@ function aliasStaffData(alias, master) {
 // 同じキーの取得が重なったら 1回にまとめる。取り直しに失敗したときは前回の値を
 // stale として返す（SalonOne の一時的な不調や利用上限で画面が真っ白にならないように）。
 const cache = new Map();
+let generation = 0; // キャッシュを消すたびに進む
 const MAX_ENTRIES = 500;
 const RETRY_AFTER_FAILURE_MS = 60 * 1000;
 
@@ -144,23 +145,32 @@ function cached(key, ttlMs, loader, refresh) {
   const hit = cache.get(key);
   const recentEnough = typeof refresh === 'number' && hit && hit.startedAt > 0 && now - hit.startedAt <= refresh;
   if (hit && (recentEnough || (!refresh && hit.expires > now))) return hit.pending;
-  const last = hit ? hit.last : null;
-  const pending = loader().then(
+  // 取りに行っている間に、次の取り直しが始まることがある（読み込み中の「更新」など）。残すのは後から始めた方の結果で、
+  // 先に始めた方の値は、後の方が失敗した時の「前回の値」にする（読めている数字まで消えないように）
+  const gen = generation;
+  const earlier = hit ? hit.pending : null;
+  const entry = { pending: null, expires: now + ttlMs, last: hit ? hit.last : null, startedAt: now };
+  entry.pending = loader().then(
     (value) => {
       const res = { value, fetchedAt: Date.now(), stale: false };
-      cache.set(key, { pending: Promise.resolve(res), expires: Date.now() + ttlMs, last: res, startedAt: now });
+      const cur = cache.get(key);
+      if (gen !== generation) return res; // 途中でキャッシュを消した（連携の設定を変えた）時は残さない
+      if (!cur || cur === entry || cur.startedAt === 0) cache.set(key, { pending: Promise.resolve(res), expires: Date.now() + ttlMs, last: res, startedAt: now });
+      else if (!cur.last || cur.last.fetchedAt < now) cur.last = res;
       return res;
     },
-    (e) => {
-      if (!last) { cache.delete(key); throw e; }
+    async (e) => {
+      const last = entry.last || (earlier && await earlier.catch(() => null));
+      const isCurrent = cache.get(key) === entry;
+      if (!last) { if (isCurrent) cache.delete(key); throw e; }
       const res = { ...last, stale: true, error: e && e.message ? e.message : String(e) };
-      cache.set(key, { pending: Promise.resolve(res), expires: Date.now() + RETRY_AFTER_FAILURE_MS, last, startedAt: 0 });
+      if (isCurrent) cache.set(key, { pending: Promise.resolve(res), expires: Date.now() + RETRY_AFTER_FAILURE_MS, last, startedAt: 0 });
       return res;
     },
   );
-  cache.set(key, { pending, expires: now + ttlMs, last, startedAt: now });
+  cache.set(key, entry);
   if (cache.size > MAX_ENTRIES) cache.delete(cache.keys().next().value);
-  return pending;
+  return entry.pending;
 }
 
 // 当月はこまめに、締まった月ほど長く持つ（1分 60回の上限を使い切らないように）
@@ -735,5 +745,6 @@ export async function loadDataset(appCtx, master, {
 }
 
 export function clearSalonOneCache() {
+  generation += 1;
   cache.clear();
 }
