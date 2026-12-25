@@ -135,7 +135,7 @@ export function Activity() {
       <PageHeader title="日々の動き" subtitle="提出の瞬間だけでなく、いつ書き始めたかも見えます" actions={<StoreFilter />} />
       <Segmented value={days} onChange={setDays} ariaLabel="期間" options={[{ value: 7, label: '7日' }, { value: 14, label: '14日' }, { value: 30, label: '30日' }]} />
       {!data && res.error ? <ErrorState error={res.error} onRetry={res.reload} /> : !data ? <LoadingState /> : (
-        <div className={cx('transition-opacity', res.stale || res.loading ? 'opacity-70' : '')}><Timeline events={data.events} /></div>
+        <div className={cx('transition-opacity', res.stale ? 'opacity-70' : '')}><Timeline events={data.events} /></div>
       )}
     </div>
   );
