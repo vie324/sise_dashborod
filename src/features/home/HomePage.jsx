@@ -466,8 +466,8 @@ export default function HomePage() {
   const goals = useGoals(month);
   const data = summary.shown;
   const isStaff = currentRole() === 'staff';
-  // 自己ベストの比較用（スタッフ本人のときだけ取得）
-  const trend = useTrend(isStaff ? month : null, storeId, 6);
+  // 自己ベストの比較用（スタッフ本人のときだけ。この月の数字を読めてから取る）
+  const trend = useTrend(isStaff && summary.data ? month : null, storeId, 6);
   const title = currentAccess ? `${greeting()}、${currentAccess.name}さん` : 'ダッシュボード';
 
   return (

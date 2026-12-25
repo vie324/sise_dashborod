@@ -1,7 +1,7 @@
 // ============================================================
 // SalonOne 分析API レスポンスの正規化
 // ------------------------------------------------------------
-// 仕様: https://salonone.net/api-docs（schema_version 2026-10-16）
+// 仕様: https://salonone.net/api-docs（schema_version 2026-12-17）
 //   /shops /staffs /visit-sources        明細（id・deleted_at など。項目の一覧は非公開）
 //   /marketing/reception-history         受付履歴の明細（予約 1件 1行。当日分は施術ツールの「本日のお客様」にも使う）
 //   /marketing/retention-summary         継続管理のサマリー
@@ -222,6 +222,16 @@ export function menuNamesOf(raw) {
 }
 
 /**
+ * SalonOne の「初回来店」の印（is_first_visit）。SalonOne の売上分析の新規数は、この印の付いた受付の数
+ * （店舗ごとに、お客様の最初の来店。会計が済んでいない予約も、来店の時刻を過ぎると印が付いて新規に数えられる。
+ * キャンセル・これからの予約には付かない）。項目が無い応答（前の版の API・デモ）は null（区分と会計完了から判断する）
+ */
+function firstVisitMark(raw) {
+  const v = raw && typeof raw === 'object' ? raw.is_first_visit ?? raw.isFirstVisit : null;
+  return v == null ? null : toBool(v);
+}
+
+/**
  * 受付履歴の明細 1行 → 受付レコード
  * 日時は店舗のタイムゾーン（オフセット付き）なので、そのまま JST の日付にする。
  */
@@ -242,6 +252,7 @@ export function normalizeReception(raw) {
     date: toJstDate(pick(raw, ['reserved_at', 'reservedAt', 'start_at', 'visit_date', 'date'])),
     status,
     customerClass: normalizeCustomerClass(raw),
+    isFirstVisit: firstVisitMark(raw),
     billing: isBillingReception(raw, menus),
     sourceName: sourceName == null ? '' : String(sourceName),
     consumedAmount: toNum(pick(raw, ['consumed_amount', 'consumedAmount', 'consumed', 'consumed_sales'], 0)),
@@ -263,7 +274,7 @@ export function normalizeReception(raw) {
 
 /**
  * 受付履歴の明細 1行 → 施術ツール（カウンセリング）の「本日のお客様」1行
- *   区分 new（その店舗で最初の予約）を初回のお客様とする。
+ *   区分 new（その店舗で最初の予約）か、SalonOne の「初回来店」の印がある受付を初回のお客様とする。
  *   氏名 customer_name は「個人情報を含める」キーのときだけ項目ごと返る（含めないキーでは項目が無い）。
  *   hasNameField でどちらのキーかを見分ける。予約メモ（memo）は画面で使わないので持たない。
  */
@@ -277,7 +288,7 @@ export function normalizeVisit(raw) {
     date: r.date,
     time: toJstTime(at),
     status: r.status,
-    isNew: r.customerClass === 'new',
+    isNew: r.customerClass === 'new' || r.isFirstVisit === true,
     // サブスク課金・決済だけの受付（来店ではない）。本日のお客様に出さない
     billing: r.billing,
     // SalonOne の顧客 ID（系列店での契約を結びつける用。画面には返さない）
@@ -349,7 +360,8 @@ export function contractsFromReceptions(receptions, opts = {}) {
 /**
  * 売上サマリ（管理画面「売上分析」と同じ計算）の 1行（全体・日別・スタッフ別に共通）
  *   消化売上 consumed_sales（会計金額＋回数券・サブスクの消化分と失効分−前受の購入額）
- *   入金売上 digest_sales / 新規数 new_visit_count（店舗ごとの初回来店）/ リピート数 repeat_visit_count（2回目以降）
+ *   入金売上 received_sales（SalonOne の画面の「入金売上」。返金を差し引いた金額。digest_sales は差し引く前なので、無い時だけ使う）
+ *   新規数 new_visit_count（店舗ごとの初回来店）/ リピート数 repeat_visit_count（2回目以降）
  *   施術数 treatment_count / 顧客数 customer_count / 購入数 purchase_count（新規のうち回数券・サブスクの契約。生涯基準）
  * 項目が無いものは null（呼び出し側で受付履歴からの集計を使う）
  */
@@ -360,7 +372,7 @@ function normalizeSalesRow(raw) {
   const visits = numOrNull(['visit_count', 'visits']) ?? (newCount != null || repeatCount != null ? (newCount || 0) + (repeatCount || 0) : null);
   return {
     consumedSales: numOrNull(['consumed_sales']),
-    depositSales: numOrNull(['digest_sales']),
+    depositSales: numOrNull(['received_sales', 'digest_sales']),
     newCount,
     repeatCount,
     treatmentCount: numOrNull(['treatment_count', 'treatments']) ?? visits,
@@ -371,6 +383,16 @@ function normalizeSalesRow(raw) {
   };
 }
 
+/**
+ * 売上サマリの日別の決済方法の内訳（payment_breakdown）から、現金で受け取った額（キャンセル料・返金も入る）。
+ * 内訳の無い応答（前の版）は null（呼び出し側で受付履歴から集計する）
+ */
+function cashOfDay(raw) {
+  const list = pick(raw, ['payment_breakdown', 'paymentBreakdown']);
+  if (!Array.isArray(list)) return null;
+  return list.filter((p) => CASH.test(String(pick(p, ['name', 'payment_method_name'], '')))).reduce((s, p) => s + toNum(pick(p, ['amount'])), 0);
+}
+
 /** 売上サマリ（店舗を指定した取得）→ 全体・日別・スタッフ別。「未割当」の行はスタッフ別から外す */
 export function normalizeSalesSummary(raw) {
   const days = pick(raw, ['by_day']);
@@ -378,7 +400,7 @@ export function normalizeSalesSummary(raw) {
   return {
     ...normalizeSalesRow(raw),
     daily: Array.isArray(days)
-      ? days.map((d) => ({ date: toJstDate(pick(d, ['date', 'day', 'business_date'])), ...normalizeSalesRow(d) })).filter((d) => d.date)
+      ? days.map((d) => ({ date: toJstDate(pick(d, ['date', 'day', 'business_date'])), ...normalizeSalesRow(d), cashSales: cashOfDay(d) })).filter((d) => d.date)
       : null,
     staff: Array.isArray(staff)
       ? staff.map((r) => ({
@@ -404,58 +426,105 @@ export function retentionCounts(summary) {
 export const isChurnedStatus = (v) => /churn|離反/i.test(String(v || ''));
 
 /**
- * 継続管理の顧客一覧 → お客様のプラン（施術 1回分の金額で、消化額が 0円の来店に当てるプランを探す）
- * @returns {Array<{ customerId:string, planName:string, churned:boolean, paymentAt:string }>}
+ * 継続管理の顧客一覧の 1行 → 集計に使う項目だけ（氏名は持たない）
+ *   months     サブスク継続月数
+ *   contracts  お客様の契約（プランごと。終わった契約も入る）。from / to は契約の開始・終了の日（終わっていなければ to は空）。
+ *              契約の内訳（contracts）が無い応答（前の版）は、行のプラン名を 1つの契約とみなす（期間はわからない）
+ */
+export function normalizeRetentionCustomer(raw) {
+  const churned = isChurnedStatus(pick(raw, ['status', 'state']));
+  const list = pick(raw, ['contracts']);
+  const contracts = Array.isArray(list) && list.length
+    ? list.map((k) => ({
+      planName: String(pick(k, ['plan_name', 'planName'], '')),
+      amount: toNum(pick(k, ['amount'])),
+      from: toJstDate(pick(k, ['started_at', 'startedAt'])) || '',
+      to: toJstDate(pick(k, ['stopped_at', 'stoppedAt'])) || '',
+      current: toBool(pick(k, ['is_current', 'isCurrent'], false)),
+    }))
+    : [{ planName: String(pick(raw, ['plan_name', 'planName'], '')), amount: 0, from: '', to: '', current: !churned }];
+  return {
+    customerId: toId(pick(raw, ['customer_id', 'customerId', 'id'])),
+    shopId: toId(pick(raw, ['shop_id', 'shopId'])),
+    churned,
+    months: toNumOrNull(pick(raw, ['subscription_months', 'subscriptionMonths'])),
+    paymentAt: String(pick(raw, ['payment_at', 'paymentAt'], '')),
+    contracts,
+  };
+}
+
+/**
+ * 顧客一覧（新しい時点のものから順に）を、店舗 × お客様ごとに 1つにまとめる。
+ *   状態・継続月数は新しい一覧の値。契約はすべての一覧から集める（同じ契約は新しい一覧の値。前の一覧にしか無い契約も残す）
+ * @param {Array<Array<Object>>} lists normalizeRetentionCustomer の一覧の配列（前の版は 1人がプランごとに複数行）
+ */
+export function mergeRetentionCustomers(lists) {
+  const out = new Map();
+  for (const list of lists) {
+    const inList = new Map();
+    for (const c of list) {
+      const key = `${c.shopId}|${c.customerId}`;
+      const same = inList.get(key);
+      if (!same) { inList.set(key, { ...c, contracts: [...c.contracts] }); continue; }
+      // 同じ一覧の中の 2行目: 契約を合わせ、継続月数は長いほう、1つでも続いていれば離反ではない
+      same.contracts.push(...c.contracts);
+      same.churned = same.churned && c.churned;
+      if (c.months != null && (same.months == null || c.months > same.months)) same.months = c.months;
+      if (c.paymentAt > same.paymentAt) same.paymentAt = c.paymentAt;
+    }
+    for (const [key, c] of inList) {
+      const newer = out.get(key);
+      if (!newer) { out.set(key, c); continue; }
+      const known = new Set(newer.contracts.map((k) => `${k.planName}|${k.from}`));
+      newer.contracts.push(...c.contracts.filter((k) => !known.has(`${k.planName}|${k.from}`)).map((k) => ({ ...k, current: false })));
+      if (newer.months == null) newer.months = c.months;
+    }
+  }
+  return [...out.values()];
+}
+
+/**
+ * お客様の契約（施術 1回分の金額で、消化額が 0円の来店に当てるプランを探す。shared/consumption.js の customerPlans）
+ * @param {Array<Object>} customers mergeRetentionCustomers の戻り値
+ * @returns {Array<{ customerId:string, planName:string, amount:number, from:string, to:string, churned:boolean, paymentAt:string }>}
  */
 export function normalizeRetentionPlans(customers) {
-  return (customers || []).map((c) => ({
-    customerId: toId(pick(c, ['customer_id', 'customerId', 'id'])),
-    planName: String(pick(c, ['plan_name', 'planName'], '')),
-    churned: isChurnedStatus(pick(c, ['status', 'state'])),
-    paymentAt: String(pick(c, ['payment_at', 'paymentAt'], '') || ''),
-  })).filter((p) => p.customerId && p.planName);
+  return (customers || []).flatMap((c) => c.contracts.map((k) => ({
+    customerId: c.customerId, planName: k.planName, amount: k.amount, from: k.from, to: k.to,
+    churned: !!k.to || c.churned, paymentAt: c.paymentAt,
+  }))).filter((p) => p.customerId && p.planName);
+}
+
+/** お客様の今のプラン（終わっているお客様は最後まで持っていたプラン）がすべて都度払いのキーワードに当たる */
+function payPerVisitOnly(c, pattern) {
+  const current = c.contracts.filter((k) => k.current);
+  return (current.length ? current : c.contracts).every((k) => pattern.test(k.planName));
 }
 
 /**
- * 継続管理の顧客一覧をお客様ごとにまとめる（1人が複数のプランを持つと複数行になるため）。
- *   months  サブスク継続月数（行の中で最も長いもの）
- *   payPerVisitOnly  プラン名がすべて都度払いのキーワードに当たる
- *   churned すべての行が離反
- */
-function retentionCustomersByPerson(customers, payPerVisitPattern) {
-  const byId = new Map();
-  (customers || []).forEach((c, i) => {
-    const id = toId(pick(c, ['customer_id', 'customerId', 'id'])) || `row-${i}`;
-    const p = byId.get(id) || { months: null, payPerVisitOnly: true, churned: true };
-    const m = toNumOrNull(pick(c, ['subscription_months', 'subscriptionMonths']));
-    if (m != null && (p.months == null || m > p.months)) p.months = m;
-    const plan = String(pick(c, ['plan_name', 'planName'], ''));
-    if (!payPerVisitPattern || !payPerVisitPattern.test(plan)) p.payPerVisitOnly = false;
-    if (!isChurnedStatus(pick(c, ['status', 'state']))) p.churned = false;
-    byId.set(id, p);
-  });
-  return [...byId.values()];
-}
-
-/**
- * 継続管理（サブスク）のサマリー + 顧客一覧 → 店舗の継続指標
+ * 継続管理（サブスク）のサマリー + お客様の一覧 → 店舗の継続指標
  *   会員数        取得時点の 正常 + 要フォロー + 要注意（離反以外）。
  *                 プラン名が都度払いのキーワードに当たるサブスクだけのお客様（顧客一覧で離反以外）は除く
  *   退会率        直近 1か月に離反へ移った人数 ÷ 1か月前の会員数
- *   平均継続期間  顧客一覧のサブスク継続月数の平均（お客様ごと。都度払いだけのお客様は除く）
+ *   平均継続期間  直近 1年にサブスクの支払いがあったお客様の、サブスク継続月数の平均（お客様ごと。都度払いだけのお客様は除く）。
+ *                 契約した月のうちに解約したお客様は一覧に出ないため、SalonOne の累計の人数との差を 1ヶ月として入れる
+ *                 （fromStart = 一覧がサブスクを始めた時からそろっている時だけ。累計の人数は期間で絞れないため）
  * @param {Object} summary   /marketing/retention-summary の data
- * @param {Array}  customers /marketing/retention-customers の一覧
- * @param {{ payPerVisitPattern?: RegExp }} [opts]
+ * @param {Array}  customers その店舗のお客様（mergeRetentionCustomers の戻り値。直近 1年の分）
+ * @param {{ payPerVisitPattern?: RegExp, fromStart?: boolean }} [opts]
  */
-export function normalizeRetention(summary, customers = [], { payPerVisitPattern } = {}) {
+export function normalizeRetention(summary, customers = [], { payPerVisitPattern, fromStart = false } = {}) {
   const members = (o) => countOf(o, 'continuing') + countOf(o, 'follow') + countOf(o, 'attention');
-  const people = retentionCustomersByPerson(customers, payPerVisitPattern);
-  const payPerVisitExcluded = payPerVisitPattern ? people.filter((p) => p.payPerVisitOnly && !p.churned).length : 0;
+  const payPerVisit = payPerVisitPattern ? customers.filter((c) => payPerVisitOnly(c, payPerVisitPattern)) : [];
+  const payPerVisitExcluded = payPerVisit.filter((c) => !c.churned).length;
   const memberCount = Math.max(0, members(summary) - payPerVisitExcluded);
   const prev = pick(summary, ['previous_month', 'previousMonth']);
   const membersAtStart = prev ? members(prev) : null;
   const churnCount = prev ? Math.max(0, countOf(summary, 'churned') - countOf(prev, 'churned')) : null;
-  const months = people.filter((p) => !(payPerVisitPattern && p.payPerVisitOnly)).map((p) => p.months).filter((v) => v != null);
+  const total = toNumOrNull(pick(summary, ['cumulative_by_type.subscription.count']));
+  const withinOneMonth = fromStart && total != null ? Math.max(0, total - customers.length) : 0;
+  const months = customers.filter((c) => !payPerVisit.includes(c) && c.months != null).map((c) => c.months)
+    .concat(Array(withinOneMonth).fill(1));
   return {
     memberCount,
     membersAtStart,

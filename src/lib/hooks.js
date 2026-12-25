@@ -5,7 +5,7 @@ import { dbGet, dbPost, salonOne, salonOnePost } from './api.js';
 // データ取得フック（キャッシュ付き・再取得中も前の表示を保つ）
 // ============================================================
 
-const cache = new Map(); // key → { data, error, loadedAt, promise }
+const cache = new Map(); // key → { data, error, loadedAt, promise, force, asked, retryAt, retries }
 const listeners = new Map(); // key → Set<fn>
 
 function notify(key) {
@@ -19,6 +19,9 @@ function subscribe(key, fn) {
   return () => listeners.get(key).delete(fn);
 }
 
+// SalonOne の利用上限に当たった時に、自動で読み直す回数（サーバーが返した秒数だけ待ってから。取れた分はサーバーに残っている）
+const MAX_AUTO_RETRY = 5;
+
 async function load(key, fetcher) {
   const entry = cache.get(key) || {};
   if (entry.promise) return entry.promise;
@@ -26,26 +29,37 @@ async function load(key, fetcher) {
     await null; // 下の cache.set の後で読み込む（読み込み中に捨てられたかを promise で見分けるため）
     let next;
     try {
-      next = { data: await fetcher(), error: null, loadedAt: Date.now(), promise: null };
+      next = { data: await fetcher({ refresh: entry.force ? 1 : undefined }), error: null, loadedAt: Date.now(), promise: null };
     } catch (e) {
-      next = { ...(cache.get(key) || {}), error: e, promise: null };
+      const prev = cache.get(key) || {};
+      const wait = e && e.body && e.body.code === 'rate_limited' ? Number(e.body.retryAfter) || 60 : 0;
+      const retries = wait ? (prev.retries || 0) + 1 : 0;
+      const retryAt = wait && retries <= MAX_AUTO_RETRY ? Date.now() + wait * 1000 : null;
+      if (wait) e.retryAt = retryAt; // 画面の案内用（あと何秒で読み直すか）
+      next = { ...prev, error: e, promise: null, retries, retryAt };
     }
     // 読み込み中に forget されたキーは戻さない（閉じた画面の古い結果を残さない）
     const cur = cache.get(key);
     if (!cur || cur.promise !== promise) return;
+    // 読み込み中に invalidate された時（保存・「更新」ボタン）は、その前の内容かもしれないので、もう一度読み直す
+    if ((cur.asked || 0) !== (entry.asked || 0)) next = { ...next, loadedAt: 0, asked: cur.asked + 1, force: !!cur.force };
     cache.set(key, next);
     notify(key);
   })();
-  cache.set(key, { ...entry, promise });
+  cache.set(key, { ...entry, force: false, promise });
   notify(key);
   return promise;
 }
 
-/** キャッシュを無効化して読み直す（prefix 一致） */
-export function invalidate(prefix) {
+/**
+ * キャッシュを無効化して読み直す（prefix 一致）
+ * @param {{ force?: boolean }} [opts] force: 次の取得だけ fetcher に refresh: 1 を渡す（サーバー側のキャッシュも読み直す）
+ */
+export function invalidate(prefix, { force = false } = {}) {
   for (const key of [...cache.keys()]) if (key.startsWith(prefix)) {
     const e = cache.get(key);
-    cache.set(key, { ...e, loadedAt: 0 });
+    // asked: 取得に失敗したまま（loadedAt が変わらない）でも、押すたびに読み直すため
+    cache.set(key, { ...e, loadedAt: 0, asked: (e.asked || 0) + 1, force: force || !!e.force, retries: 0 });
     notify(key);
   }
 }
@@ -60,8 +74,10 @@ export function forget(prefix) {
 
 /**
  * @param {string|null} key     キャッシュキー（null なら取得しない）
- * @param {() => Promise<any>} fetcher
+ * @param {(opts:{ refresh?:1 }) => Promise<any>} fetcher refresh は「更新」ボタンの直後の取得だけ 1
  * @param {{ maxAge?: number }} [opts]
+ * @returns shown: 表示するデータ。キー（月・店舗など）が変わった直後は、読み込みが済むまで前のキーのデータ（stale: true）。
+ *   新しいキーの読み込みに失敗した時は null（前の月・店舗の数字を、選んだ月・店舗の数字のように見せない）
  */
 export function useResource(key, fetcher, { maxAge = 60 * 1000 } = {}) {
   const fetcherRef = useRef(fetcher);
@@ -78,16 +94,25 @@ export function useResource(key, fetcher, { maxAge = 60 * 1000 } = {}) {
     if (!key) return;
     const e = cache.get(key);
     if (!e || (!e.promise && (!e.loadedAt || Date.now() - e.loadedAt > maxAge))) {
-      load(key, () => fetcherRef.current());
+      load(key, (opts) => fetcherRef.current(opts));
     }
-  }, [key, maxAge, snapshot && snapshot.loadedAt]);
+  }, [key, maxAge, snapshot && snapshot.loadedAt, snapshot && snapshot.asked]);
 
-  const reload = useCallback(() => (key ? load(key, () => fetcherRef.current()) : Promise.resolve()), [key]);
+  // 利用上限に当たった時は、画面を開いている間だけ、時間を置いて読み直す
+  const retryAt = snapshot && !snapshot.promise ? snapshot.retryAt || null : null;
+  useEffect(() => {
+    if (!key || !retryAt) return undefined;
+    const timer = setTimeout(() => load(key, (opts) => fetcherRef.current(opts)), Math.max(0, retryAt - Date.now()));
+    return () => clearTimeout(timer);
+  }, [key, retryAt]);
+
+  const reload = useCallback(() => (key ? load(key, (opts) => fetcherRef.current(opts)) : Promise.resolve()), [key]);
   const current = snapshot && snapshot.data !== undefined ? snapshot.data : null;
+  const last = snapshot && snapshot.error ? null : lastData.current;
   return {
     data: current,
-    shown: current || lastData.current,
-    stale: !current && !!lastData.current,
+    shown: current || last,
+    stale: !current && !!last,
     error: snapshot ? snapshot.error : null,
     loading: !!(snapshot && snapshot.promise) || (!!key && !snapshot),
     reload,
@@ -97,24 +122,25 @@ export function useResource(key, fetcher, { maxAge = 60 * 1000 } = {}) {
 // ------------------------------------------------------------
 // SalonOne
 // ------------------------------------------------------------
-// 「更新」ボタンの直後だけ refresh=1 を付け、サーバー側のキャッシュも読み直させる
-let forceRefreshUntil = 0;
-const refreshFlag = () => (Date.now() < forceRefreshUntil ? 1 : undefined);
-
+// 「更新」ボタンの直後の取得だけ refresh=1 を付け、サーバー側のキャッシュも読み直させる
 export function useSummary(month, storeId) {
   const key = month ? `summary:${month}:${storeId || 'all'}` : null;
-  return useResource(key, () => salonOne('summary', { month, storeId, refresh: refreshFlag() }), { maxAge: 3 * 60 * 1000 });
+  return useResource(key, ({ refresh }) => salonOne('summary', { month, storeId, refresh }), { maxAge: 3 * 60 * 1000 });
 }
 
+/**
+ * 月ごとの推移。同じ画面で useSummary も使う時は、サマリが読めてから取る（month に summary.data ? 月 : null を渡す）。
+ * 同時に取ると SalonOne の呼び出しが重なり、1分 60回の利用上限に当たるため
+ */
 export function useTrend(month, storeId, months = 12) {
   const key = month ? `trend:${month}:${storeId || 'all'}:${months}` : null;
-  return useResource(key, () => salonOne('trend', { month, storeId, months, refresh: refreshFlag() }), { maxAge: 10 * 60 * 1000 });
+  return useResource(key, ({ refresh }) => salonOne('trend', { month, storeId, months, refresh }), { maxAge: 10 * 60 * 1000 });
 }
 
 /** 新規台帳（その月の新規のお客様と、契約できたかの記録） */
 export function useLeads(month, storeId) {
   const key = month ? `leads:${month}:${storeId || 'all'}` : null;
-  return useResource(key, () => salonOne('leads', { month, storeId, refresh: refreshFlag() }), { maxAge: 2 * 60 * 1000 });
+  return useResource(key, ({ refresh }) => salonOne('leads', { month, storeId, refresh }), { maxAge: 2 * 60 * 1000 });
 }
 
 /** 未契約の理由の一覧（month までの months ヶ月。記録だけから作る） */
@@ -131,23 +157,20 @@ export async function saveLeadRecord(body) {
   return r;
 }
 
+/** 「更新」ボタン・連携の設定の変更: SalonOne の数字を、サーバー側のキャッシュも使わずに読み直す */
 export function refreshSalonOne() {
-  forceRefreshUntil = Date.now() + 8000;
-  invalidate('leads:');
-  invalidate('summary:');
-  invalidate('trend:');
-  invalidate('cash:');
+  for (const prefix of ['leads:', 'summary:', 'trend:', 'cash:']) invalidate(prefix, { force: true });
 }
 
 /**
- * 1店舗・1ヶ月の SalonOne の日別の現金売上（出納帳の突合・レジ金チェック・日次締め用。受付履歴だけを読む軽い取得）。
+ * 1店舗・1ヶ月の SalonOne の日別の現金売上（出納帳の突合・レジ金チェック・日次締め用。売上分析の日別の現金だけを読む軽い取得）。
  * fresh: 開くたびに SalonOne から読み直す（レジ金チェック・締めのダイアログ。数分前の金額で差異を出さないため）
  */
 export function useStoreCash(month, storeId, { fresh = false } = {}) {
   const [openedAt] = useState(() => Date.now());
   const ok = month && storeId && storeId !== 'all';
   const key = ok ? `cash:${month}:${storeId}${fresh ? `:fresh:${openedAt}` : ''}` : null;
-  const res = useResource(key, () => salonOne('cash', { month, storeId, refresh: fresh ? 1 : refreshFlag() }), { maxAge: 3 * 60 * 1000 });
+  const res = useResource(key, ({ refresh }) => salonOne('cash', { month, storeId, refresh: fresh ? 1 : refresh }), { maxAge: 3 * 60 * 1000 });
   // 開くたびに読み直した結果は、閉じたら捨てる（開くたびにキャッシュが増えないように）
   useEffect(() => (fresh && key ? () => forget(key) : undefined), [fresh, key]);
   // 店舗や月を切り替えた直後は前の結果が残っているので、条件が一致するものだけ返す

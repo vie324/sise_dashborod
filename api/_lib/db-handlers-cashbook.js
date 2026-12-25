@@ -290,7 +290,7 @@ async function cbImportSalonOneCash(body, staffCtx) {
   let cash;
   try {
     // 取り込む金額は常に SalonOne から読み直す（当月・前月。画面に出ていた金額が数分前のものでも、最新で記録する）。
-    // 受付履歴だけを取るので、1ヶ月あたり 1回の呼び出しで済む
+    // SalonOne の売上分析の日別の現金だけを取るので、1ヶ月あたり 1回の呼び出しで済む
     cash = await dailyCashSales(staffCtx, { storeId, months: [...new Set(dates.map(monthOf))].sort(), refresh: true });
   } catch (e) {
     if (e instanceof AccessError) return { error: e.message };
@@ -300,6 +300,8 @@ async function cbImportSalonOneCash(body, staffCtx) {
   // デモデータを実際の出納帳へ書き込まない
   if (cash.mode !== 'live') return { error: 'SalonOne が未接続のため取り込めません（デモデータは取り込みません）', demo: true };
   if (!cash.linked) return { error: 'この店舗は SalonOne の店舗と対応付けされていません（設定 > SalonOne連携）' };
+  // 取り直せずに前回の金額が返った時は取り込まない（古い金額のまま日を締めると、後から直せない）
+  if (cash.stale) return { error: 'SalonOne から最新の現金売上を取得できなかったため、取り込みませんでした。1分ほどおいてもう一度お試しください' };
 
   const canonical = await resolveStoreId(storeId);
   const results = [];

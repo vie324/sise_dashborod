@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { computeMonth, computeRetention, combineShops, forecastMonthEnd } from '../shared/metrics.js';
+import { computeMonth, computeRetention, combineShops, forecastMonthEnd, findFirstVisits, openFirstVisits } from '../shared/metrics.js';
 import { resolveChannel, guessChannel } from '../shared/channels.js';
 import { computeStaffIncentive } from '../shared/incentive.js';
 
@@ -13,6 +13,8 @@ test('媒体名から経路キーを推定し、明示マッピングを優先�
   assert.equal(guessChannel('Instagram広告'), 'meta');
   assert.equal(guessChannel('インスタ'), 'instagram');
   assert.equal(guessChannel('ホームページ'), 'homepage');
+  assert.equal(guessChannel('HP/SEO'), 'homepage'); // 自社のホームページ（検索からの来店）
+  assert.equal(guessChannel('HP'), 'hotpepper'); // 「HP」だけならホットペッパーの略
   assert.equal(guessChannel('ミニモ'), 'minimo');
   assert.equal(guessChannel('Threads'), 'threads');
   assert.equal(guessChannel('ご紹介'), 'referral');
@@ -95,6 +97,52 @@ test('最初の予約をキャンセルして後日来店したお客様も新�
   assert.equal(m.staff.s2, undefined); // キャンセルした予約の担当には付けない
 });
 
+test('SalonOne の「初回来店」の印がある応答では、印で新規を数える（売上分析の新規数と同じ。会計前の予約も入る）', () => {
+  const V = (o) => R({ isFirstVisit: false, ...o });
+  const receptions = [
+    V({ id: 1, date: '2026-11-03', customerId: 'n1', customerClass: 'new', isFirstVisit: true, sourceName: 'ホットペッパー' }),
+    V({ id: 2, date: '2026-11-20', customerId: 'n1', customerClass: 'repeat', sourceName: 'ホットペッパー' }),
+    // 会計が済んでいないまま日が過ぎた予約（SalonOne は新規に数える）。翌月の来店は新規ではない
+    V({ id: 3, date: '2026-11-05', customerId: 'n2', customerClass: 'new', isFirstVisit: true, status: 'reserved', sourceName: 'Instagram' }),
+    V({ id: 4, date: '2026-12-01', customerId: 'n2', customerClass: 'existing', sourceName: 'Instagram' }),
+    // 当日キャンセルした新規。SalonOne では新規に数えない（印が残っていても）
+    V({ id: 5, date: '2026-11-06', customerId: 'n3', customerClass: 'new', status: 'cancelled', sourceName: 'ホットペッパー' }),
+    V({ id: 6, date: '2026-11-06', customerId: 'n4', customerClass: 'new', isFirstVisit: true, status: 'no_show', sourceName: 'ホットペッパー' }),
+    // 最初の予約をキャンセルして来店: 印は来店した受付に付く。媒体が無ければ最初の予約の媒体
+    V({ id: 7, date: '2026-10-28', customerId: 'n5', customerClass: 'new', status: 'cancelled', sourceName: 'HP/SEO', staffId: 's2' }),
+    V({ id: 8, date: '2026-11-12', customerId: 'n5', customerClass: 'existing', isFirstVisit: true, sourceName: '' }),
+    // 区分が new でも印の無い来店（別の店舗から来たお客様など）は新規ではない
+    V({ id: 9, date: '2026-11-13', customerId: 'n6', customerClass: 'new', sourceName: 'ホットペッパー' }),
+    // 来店ではない課金（サブスク課金の行）は入金だけに入れる
+    V({ id: 10, date: '2026-11-15', customerId: 'm1', billing: true, consumedAmount: 0, salesAmount: 12000, paymentMethod: 'クレジットカード' }),
+  ];
+  const contracts = [
+    { customerId: 'n1', shopId: 'A', type: 'subscription', startDate: '2026-11-20' },
+    { customerId: 'n2', shopId: 'A', type: 'subscription', startDate: '2026-12-01' }, // 初回来店の月（11月）の契約
+  ];
+  const m = computeMonth({ receptions, contracts, month: '2026-11', asOf: '2026-12-10' });
+  const shop = m.shops.A;
+  assert.deepEqual([...findFirstVisits(receptions, '2026-11').values()].map((v) => [v.r.id, v.sourceName]).sort((a, b) => a[0] - b[0]), [[1, 'ホットペッパー'], [3, 'Instagram'], [8, 'HP/SEO']]);
+  assert.equal(shop.newCount, 3);
+  assert.equal(shop.newVisitTotal, 3);
+  assert.deepEqual({ hpb: shop.newVisits.hotpepper, insta: shop.newVisits.instagram, home: shop.newVisits.homepage }, { hpb: 1, insta: 1, home: 1 });
+  assert.equal(shop.newContractTotal, 2);
+  assert.equal(shop.treatmentCount, 4); // 会計完了の来店（1・2・8・9）。課金の行は入れない
+  assert.equal(shop.customerCount, 3); // n1・n5・n6
+  assert.equal(shop.repeatCount, 2); // 施術数 4 − 会計の済んだ初回 2（会計前の初回は施術数に入っていない）
+  assert.equal(shop.depositSales, 12000);
+  assert.equal(shop.daily.find((d) => d.date === '2026-11-05').newVisits, 1);
+  const s1 = m.staff.s1;
+  assert.deepEqual({ news: s1.newCount, repeat: s1.repeatCount, treatments: s1.treatmentCount }, { news: 3, repeat: 2, treatments: 4 });
+  // 会計前の新規は翌月の新規にもならない
+  assert.equal(computeMonth({ receptions, contracts, month: '2026-12', asOf: '2026-12-10' }).shops.A.newCount, 0);
+
+  // 会計が済んでいないまま日が過ぎた初回の来店（当日の分はこれから会計する）
+  assert.deepEqual(openFirstVisits(receptions, { month: '2026-11', before: '2026-11-30' }).map((r) => r.id), [3]);
+  assert.deepEqual(openFirstVisits(receptions, { month: '2026-11', before: '2026-11-05' }), []);
+  assert.deepEqual(openFirstVisits(receptions, { month: '2026-12', before: '2026-12-31' }), []);
+});
+
 test('売上分析の数字（売上サマリ）を使う。施術消化売上は施術 1回分の合計から物販を差し引く（SalonOne の消化売上は参考）', () => {
   const receptions = [
     R({ date: '2026-11-02', customerId: 'c1', consumedAmount: 8000, salesAmount: 8000, cashAmount: 8000 }),
@@ -131,7 +179,7 @@ test('売上分析の数字（売上サマリ）を使う。施術消化売上�
   assert.equal(shop.repeatCount, 3);
   assert.equal(shop.treatmentCount, 4);
   assert.equal(shop.purchaseCount, 1);
-  assert.equal(shop.cashSales, 11000); // 現金は受付履歴から
+  assert.equal(shop.cashSales, 11000); // 日別に決済方法の内訳が無い売上サマリでは、現金は受付履歴から
   // 日別の施術消化売上は受付履歴の形のまま合計に合わせる（入金・施術数は売上分析の日別）
   assert.deepEqual(shop.daily.map((d) => [d.date, d.consumedSales, d.newVisits, d.cashSales, d.depositSales]), [
     ['2026-11-02', 7200, 0, 8000, 8000], ['2026-11-03', 2700, 1, 3000, 3000], ['2026-11-04', 5400, 0, 0, 0], ['2026-11-15', 0, 0, 0, 4000],
@@ -161,6 +209,19 @@ test('売上分析の数字（売上サマリ）を使う。施術消化売上�
   const other = computeMonth({ receptions: [], contracts: [], month: '2026-11', asOf: '2026-11-30', salesSummaries });
   assert.equal(other.shops.A.consumedSales, 0);
   assert.equal(other.staff.s1.consumedSales, 0);
+});
+
+test('現金売上は売上サマリの日別の現金を使う（受付履歴に出てこない現金のキャンセル料も入る）', () => {
+  const receptions = [
+    R({ date: '2026-11-02', customerId: 'c1', salesAmount: 8000, cashAmount: 8000 }),
+    R({ date: '2026-11-08', customerId: 'c2', salesAmount: 5000, cashAmount: 5000 }),
+  ];
+  const day = (date, cashSales, depositSales) => ({ date, cashSales, depositSales, newCount: 0, treatmentCount: 1 });
+  const salesSummaries = { A: { depositSales: 16300, newCount: 0, treatmentCount: 2, daily: [day('2026-11-02', 8000, 8000), day('2026-11-08', 8300, 8300), day('2026-11-09', 0, 0)], staff: null } };
+  const shop = computeMonth({ receptions, contracts: [], month: '2026-11', asOf: '2026-11-30', salesSummaries }).shops.A;
+  assert.equal(shop.cashSales, 16300);
+  assert.deepEqual(shop.daily.map((d) => [d.date, d.cashSales]), [['2026-11-02', 8000], ['2026-11-08', 8300], ['2026-11-09', 0]]);
+  assert.equal(combineShops([shop]).cashSales, 16300);
 });
 
 test('現金は分割決済の内訳（cashAmount）を優先する', () => {

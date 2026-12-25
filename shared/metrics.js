@@ -7,6 +7,8 @@
 //   { id, shopId, staffId, staffName?, customerId, date:'YYYY-MM-DD',
 //     status:'completed'|'reserved'|'checked_in'|'cancelled'|'no_show',
 //     customerClass:'new'|'repeat'|'existing', sourceName,
+//     isFirstVisit?,    // SalonOne の「初回来店」の印（is_first_visit）。true / false。項目の無い応答・デモは null（無し）
+//     billing?,         // 来店ではない課金（サブスク課金・決済だけの受付）
 //     consumedAmount,   // 施術 1回分の金額（shared/consumption.js の valueReceptions で SalonOne の消化額から付ける）
 //     salesAmount,      // 会計金額（入金）
 //     cashAmount?,      // そのうち現金（分割決済の内訳から。無ければ paymentMethod で判定）
@@ -18,17 +20,21 @@
 //
 // 売上サマリ salesSummary（SalonOne の「売上分析」と同じ数字。店舗ごと）:
 //   { consumedSales, depositSales, newCount, repeatCount, treatmentCount, customerCount, purchaseCount, productSales,
-//     daily:[{ date, ...同じ項目 }] | null, staff:[{ staffId, name, ...同じ項目 }] | null }
+//     daily:[{ date, ...同じ項目, cashSales }] | null, staff:[{ staffId, name, ...同じ項目 }] | null }
 //   null の項目は受付履歴からの集計のまま。
 //
 // 集計ルール
 //   - 施術消化売上は、受付履歴の会計完了の来店の「施術 1回分の金額」の合計から、売上分析の物販売上を差し引いた金額
 //     （shared/consumption.js。SalonOne の売上分析の消化売上とは定義が違う。参考に salonOneConsumedSales に残す）
-//   - 入金売上・新規数・既存数（2回目以降の来店）・施術数・顧客数・契約数（購入数）は、
+//   - 入金売上・現金売上・新規数・既存数（2回目以降の来店）・施術数・顧客数・契約数（購入数）は、
 //     売上サマリがあればその値を使う（SalonOne の売上分析と同じ数字にする）。
 //     無いとき（デモ・取得失敗）は受付履歴の会計完了（completed）の予約から集計する
-//   - 新規 = その店舗で初めての来店（会計完了）。最初の予約をキャンセルして後日来店した場合も含む。
-//            担当はその来店のスタッフ。経路はその来店の媒体（無ければ最初の予約の媒体）
+//     （現金のキャンセル料は、受付履歴の会計完了の予約には出てこないので、売上サマリの現金だけに入る）
+//   - 来店ではない課金（サブスク課金の行）は、入金・現金には入れ、施術数・顧客数には入れない
+//   - 新規 = その店舗で初めての来店。SalonOne の「初回来店」の印（is_first_visit）が付いた受付で、売上分析の新規数と同じ数え方。
+//            会計が済んでいない予約も、来店の時刻を過ぎると SalonOne が新規に数える（来店していなければキャンセルにすると外れる）。
+//            担当はその受付のスタッフ、経路はその受付の媒体。
+//            印の無い応答・デモでは、区分 new の予約（キャンセルなら、その後の最初の来店）が会計完了した時に数える
 //   - 契約 = 新規のお客様が回数券・サブスクを購入（または入会）したか。初回来店の月に計上し、
 //            基準日までの契約を数える（SalonOne の「購入数」と同じ生涯基準。後の月の契約で増えることがある）
 //   - 経路別の新規・契約（インセンティブの 3経路・SNS・紹介）は受付履歴から集計する
@@ -53,6 +59,7 @@ function newStaffBucket(staffId, shopId) {
     firstVisitConsumed: 0,
     depositSales: 0,
     treatmentCount: 0,
+    firstVisitCount: 0,
     customerIds: new Set(),
     newVisits: emptyChannelMap(),
     newContracts: emptyChannelMap(),
@@ -71,6 +78,7 @@ function newShopBucket(shopId) {
     firstVisitConsumed: 0,
     depositSales: 0,
     treatmentCount: 0,
+    firstVisitCount: 0, // 会計の済んだ初回来店（既存数 = 施術数 − この数）
     cashSales: 0,
     customerIds: new Set(),
     newVisits: emptyChannelMap(),
@@ -93,7 +101,8 @@ const isCash = (method) => /現金|cash/i.test(String(method || ''));
 const cashOf = (r) => (r.cashAmount != null ? n(r.cashAmount) : (isCash(r.paymentMethod) ? n(r.salesAmount) : 0));
 
 /**
- * 1店舗・1ヶ月の日別の現金売上（出納帳への取り込み・突合用）。computeMonth の店舗の日別 cashSales と同じ数え方
+ * 受付履歴から数えた、1店舗・1ヶ月の日別の現金売上。出納帳への取り込み・突合で、売上分析の日別の現金
+ * （売上サマリの daily[].cashSales）を取れない時だけ使う（キャンセル料・返金は受付履歴に出ないので入らない）
  * @returns {Object<string, number>} 'YYYY-MM-DD' → 現金売上（会計完了の予約のうち現金で受け取った額）
  */
 export function cashByDay(receptions, shopId, month) {
@@ -105,6 +114,7 @@ export function cashByDay(receptions, shopId, month) {
   }
   return out;
 }
+
 /**
  * 1店舗・1ヶ月の、現金の分がわからない会計（「現金 / クレジットカード」のように複数の決済方法で内訳が無いもの。
  * cashByDay には入れていない）
@@ -190,64 +200,79 @@ export function computeRetention(contracts, shopId, month, asOf) {
 
 const byDate = (a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0);
 
+const byDateTime = (a, b) => byDate(a, b) || String(a.time || '').localeCompare(String(b.time || ''));
+const isCancelled = (r) => r.status === 'cancelled' || r.status === 'no_show';
+
+/** 店舗 × お客様ごとの受付（日時の順）。`${shopId}|${customerId}` → 受付[] */
+function byShopCustomer(receptions, where = () => true) {
+  const out = new Map();
+  for (const r of receptions || []) {
+    if (!r || !r.customerId || !r.date || !where(r)) continue;
+    const key = `${r.shopId}|${r.customerId}`;
+    const list = out.get(key) || [];
+    list.push(r);
+    out.set(key, list);
+  }
+  for (const list of out.values()) list.sort(byDateTime);
+  return out;
+}
+
 /**
- * 店舗ごとの「初めての来店」を探す。
- *   区分 new（その店舗で最初の予約）が会計完了した来店。
- *   最初の予約がキャンセル・無断だったお客様は、その後の最初の会計完了の来店（SalonOne の売上分析と同じく来店で数える）。
- *   新規の数（売上分析の新規の内訳）と新規台帳で使う。
+ * 店舗ごとの「初めての来店」を探す。新規の数（売上分析の新規の内訳・インセンティブ）と新規台帳で使う。
+ *   SalonOne の「初回来店」の印（isFirstVisit）がある応答では、その月の印の付いた受付（お客様ごとに 1件）。
+ *   売上分析の新規数と同じ数え方で、会計が済んでいない予約も入る（r.status で見分ける。openFirstVisits）。
+ *   印の無い応答（前の版の API・デモ）では、区分 new（その店舗で最初の予約）が会計完了した来店。
+ *   最初の予約がキャンセル・無断だったお客様は、その後の最初の会計完了の来店。
  * @returns {Map<string, { r:Object, sourceName:string }>} `${shopId}|${customerId}` → その月の初回来店と媒体
  */
 export function findFirstVisits(receptions, month) {
-  const byKey = new Map();
-  for (const r of receptions) {
-    if (!r.customerId || !r.date) continue;
-    const key = `${r.shopId}|${r.customerId}`;
-    const list = byKey.get(key) || [];
-    list.push(r);
-    byKey.set(key, list);
-  }
   const out = new Map();
-  for (const [key, list] of byKey) {
-    list.sort(byDate);
+  for (const [key, list] of byShopCustomer(receptions)) {
     const i = list.findIndex((r) => r.customerClass === 'new');
-    if (i < 0) continue;
-    const firstBooking = list[i];
-    // 最初の予約より前に会計完了の来店があるなら、その店舗の初回ではない
-    if (list.slice(0, i).some((r) => r.status === 'completed' && r.date < firstBooking.date)) continue;
-    const firstVisit = firstBooking.status === 'completed' ? firstBooking : list.slice(i + 1).find((r) => r.status === 'completed');
+    const firstBooking = i < 0 ? null : list[i];
+    let firstVisit = null;
+    if (list.some((r) => r.isFirstVisit != null)) {
+      firstVisit = list.find((r) => r.isFirstVisit === true && !isCancelled(r) && monthOf(r.date) === month) || null;
+    } else if (firstBooking && !list.slice(0, i).some((r) => r.status === 'completed' && r.date < firstBooking.date)) {
+      // 最初の予約より前に会計完了の来店があるなら、その店舗の初回ではない
+      firstVisit = firstBooking.status === 'completed' ? firstBooking : list.slice(i + 1).find((r) => r.status === 'completed') || null;
+    }
     if (!firstVisit || monthOf(firstVisit.date) !== month) continue;
-    out.set(key, { r: firstVisit, sourceName: firstVisit.sourceName || firstBooking.sourceName || '' });
+    out.set(key, { r: firstVisit, sourceName: firstVisit.sourceName || (firstBooking && firstBooking.sourceName) || '' });
   }
   return out;
 }
 
-const byDateTime = (a, b) => byDate(a, b) || String(a.time || '').localeCompare(String(b.time || ''));
+/**
+ * 会計が済んでいないまま日が過ぎた、初めての来店（SalonOne で「予約」「来店中」のまま残っている受付）。
+ * SalonOne の新規数に入っているので画面の新規にも数えている。来店していないお客様なら SalonOne でキャンセルにすると外れる
+ * @param {Array} receptions 正規化済みの受付
+ * @param {{ month:string, before:string }} opts before より前の日の分（当日はこれから会計するので除く）
+ * @returns {Array<Object>} 受付（日時の順）
+ */
+export function openFirstVisits(receptions, { month, before }) {
+  return [...findFirstVisits(receptions, month).values()]
+    .map((v) => v.r)
+    .filter((r) => r.status !== 'completed' && r.date < before)
+    .sort(byDateTime);
+}
 
 /**
  * これからの新規の予約（from〜to の「予約」の状態の受付）。店舗 × お客様ごとに いちばん早い 1件。
- *   新規 = その店舗で会計の済んだ来店がまだ無いお客様の、区分 new の予約。
+ *   新規 = その店舗でまだ来店していないお客様の、区分 new の予約。
  *          最初の予約（区分 new）をキャンセル・無断にして取り直した予約（区分が既存になる）も新規に数える
+ *   会計の済んだ来店があるお客様と、もう新規に数えたお客様（SalonOne の「初回来店」の印がある。会計が済んでいなくても）は入れない
  *   媒体はその予約の来店経由（無ければ区分 new の予約の来店経由）。サブスク課金・決済だけの受付は入れない
  * @param {Array} receptions 正規化済みの受付（前の月も入れると、キャンセルの後に取り直した予約も新規とわかる）
  * @param {{ from:string, to:string, shopIds?:Set<string>|null }} opts
  * @returns {Array<{ r:Object, sourceName:string }>} 日付・時刻の順
  */
 export function upcomingNewReservations(receptions, { from, to, shopIds = null }) {
-  const byKey = new Map();
-  for (const r of receptions || []) {
-    if (!r || !r.customerId || !r.date || r.billing) continue;
-    if (shopIds && !shopIds.has(r.shopId)) continue;
-    const key = `${r.shopId}|${r.customerId}`;
-    const list = byKey.get(key) || [];
-    list.push(r);
-    byKey.set(key, list);
-  }
   const out = [];
-  for (const list of byKey.values()) {
-    list.sort(byDateTime);
+  for (const list of byShopCustomer(receptions, (r) => !r.billing && (!shopIds || shopIds.has(r.shopId))).values()) {
     const next = list.find((r) => r.status === 'reserved' && r.date >= from && r.date <= to);
     if (!next) continue;
-    if (list.some((r) => r.status === 'completed' && r.date < next.date)) continue;
+    if (list.some((r) => r.isFirstVisit === true || (r.status === 'completed' && r.date < next.date))) continue;
     const firstNew = list.find((r) => r.customerClass === 'new');
     if (next.customerClass !== 'new' && !(firstNew && firstNew.status !== 'completed')) continue;
     out.push({ r: next, sourceName: next.sourceName || (firstNew && firstNew.sourceName) || '' });
@@ -279,7 +304,7 @@ function rescaleDaily(daily, key, total, fallbackDate) {
 }
 
 const OFFICIAL_KEYS = ['depositSales', 'treatmentCount', 'customerCount', 'newCount', 'repeatCount', 'purchaseCount'];
-const DAILY_KEYS = { depositSales: 'depositSales', treatmentCount: 'treatmentCount', newCount: 'newVisits' };
+const DAILY_KEYS = { depositSales: 'depositSales', treatmentCount: 'treatmentCount', newCount: 'newVisits', cashSales: 'cashSales' };
 
 /**
  * 施術消化売上から物販売上を差し引く（物販は来店ごとに分けられないので月の合計で）。
@@ -311,8 +336,10 @@ function applySalesSummaries(summaries, shopOut, staffOut, { emptyShop, emptySta
     shop.productSales = sum.productSales;
     if (receptionShops.has(shopId)) deductProducts(shop, sum.productSales, lastDate);
     if (sum.daily) {
-      // 売上分析にある項目だけ日別を置き換える（現金売上は受付履歴のまま）
+      // 売上分析にある項目だけ日別を置き換える
       const keys = Object.keys(DAILY_KEYS).filter((k) => sum.daily.some((d) => d[k] != null));
+      // 現金（決済方法の内訳）は日別にだけ付くので、店舗の現金売上は日別の合計にする
+      if (keys.includes('cashSales')) shop.cashSales = sum.daily.reduce((s, d) => s + n(d.cashSales), 0);
       const map = new Map(shop.daily.map((d) => [d.date, { ...d }]));
       for (const d of map.values()) for (const k of keys) d[DAILY_KEYS[k]] = 0;
       for (const d of sum.daily) {
@@ -391,34 +418,36 @@ export function computeMonth({ receptions, contracts, month, asOf, channelMap, r
     const consumed = n(r.consumedAmount);
     const sales = n(r.salesAmount);
     const first = firstVisitSet.has(r);
+    // 来店ではない課金（サブスク課金の行）は、入金・現金だけに入れる（施術数・顧客数は SalonOne の売上分析と同じく来店の分）
+    const visit = r.billing ? 0 : 1;
     shop.consumedSales += consumed;
     shop.depositSales += sales;
-    shop.treatmentCount += 1;
-    if (first) shop.firstVisitConsumed += consumed;
+    shop.treatmentCount += visit;
+    if (first) { shop.firstVisitConsumed += consumed; shop.firstVisitCount += visit; }
     else shop.existingConsumedSales += consumed;
-    if (r.customerId) shop.customerIds.add(r.customerId);
+    if (visit && r.customerId) shop.customerIds.add(r.customerId);
     const cash = cashOf(r);
     shop.cashSales += cash;
     const sd = dayBucket(shop.daily, r.date);
     sd.consumedSales += consumed;
     sd.depositSales += sales;
-    sd.treatmentCount += 1;
+    sd.treatmentCount += visit;
     sd.cashSales += cash;
 
     if (r.staffId) {
       const st = getStaff(r.staffId, r.shopId);
       st.consumedSales += consumed;
       st.depositSales += sales;
-      st.treatmentCount += 1;
-      if (first) st.firstVisitConsumed += consumed;
+      st.treatmentCount += visit;
+      if (first) { st.firstVisitConsumed += consumed; st.firstVisitCount += visit; }
       else st.existingConsumedSales += consumed;
-      if (r.customerId) st.customerIds.add(r.customerId);
+      if (visit && r.customerId) st.customerIds.add(r.customerId);
       if (r.staffName) st.name = r.staffName;
-      st.shopVotes.set(r.shopId, (st.shopVotes.get(r.shopId) || 0) + 1);
+      st.shopVotes.set(r.shopId, (st.shopVotes.get(r.shopId) || 0) + visit);
       const dd = dayBucket(st.daily, r.date);
       dd.consumedSales += consumed;
       dd.depositSales += sales;
-      dd.treatmentCount += 1;
+      dd.treatmentCount += visit;
     }
   }
 
@@ -476,7 +505,8 @@ export function computeMonth({ receptions, contracts, month, asOf, channelMap, r
       newVisitTotal,
       newContractTotal,
       newCount: newVisitTotal,
-      repeatCount: Math.max(0, treatmentCount - newVisitTotal),
+      // 2回目以降の来店（会計が済んでいない初回来店は施術数に入っていないので、会計の済んだ分だけを引く）
+      repeatCount: Math.max(0, treatmentCount - b.firstVisitCount),
       purchaseCount: newContractTotal,
     };
   };

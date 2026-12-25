@@ -5,7 +5,7 @@
 // GET /api/salonone?action=summary&month=YYYY-MM&storeId=  月次の実績・インセンティブ
 // GET /api/salonone?action=trend&months=6&month=YYYY-MM&storeId=  月次推移
 // GET /api/salonone?action=visits&storeId=                本日の予約（施術ツールのカウンセリング用）
-// GET /api/salonone?action=cash&storeId=&month=YYYY-MM     1店舗の日別の現金売上（出納帳の突合・締め用。受付履歴だけを取る）
+// GET /api/salonone?action=cash&storeId=&month=YYYY-MM     1店舗の日別の現金売上（出納帳の突合・締め用。売上分析の日別の現金だけを取る）
 // GET /api/salonone?action=master                         対応付け用マスタ（管理者・本部）
 // GET /api/salonone?action=planUnits&month=YYYY-MM         プランの施術 1回分の金額（自動で決まった金額と、0円の来店に当てた数。管理者・本部）
 // GET /api/salonone?action=probe                          接続テスト（管理者・本部）
@@ -69,6 +69,9 @@ async function runSnapshot() {
   return { status: 200, body: { success: true, ...r, consumption } };
 }
 
+// 「更新」で、この時間以内に SalonOne へ取りに行ったものはそのまま使う
+const REFRESH_SHARE_MS = 10 * 1000;
+
 // 管理者が手で記録を動かすのは 10分に 1回まで（SalonOne の呼び出し回数を抑える。インスタンスごと）
 const MANUAL_SNAPSHOT_INTERVAL_MS = 10 * 60 * 1000;
 let lastManualSnapshot = 0;
@@ -108,7 +111,8 @@ export default async function handler(req, res) {
   const today = todayJst();
   const month = isMonth(q.month) ? q.month : monthOf(today);
   const storeId = q.storeId ? String(q.storeId) : 'all';
-  const refresh = q.refresh === '1' || q.refresh === 'true';
+  // 「更新」: SalonOne から取り直す。ほぼ同時の取り直し（1つの画面で何ヶ月分も開いている時）は、同じものを 2回取らない
+  const refresh = q.refresh === '1' || q.refresh === 'true' ? REFRESH_SHARE_MS : false;
 
   try {
     switch (action) {
@@ -226,6 +230,8 @@ export default async function handler(req, res) {
     if (e instanceof AccessError) return res.status(e.status).json({ error: e.message });
     if (e && e.name === 'SalonOneError') {
       console.error('[salonone]', e.message, e.body || '');
+      // 利用上限: 取れた分はキャッシュに残っている。画面は retryAfter 秒後に自動で読み直す（src/lib/hooks.js）
+      if (e.code === 'rate_limited') return res.status(503).json({ error: e.message, code: e.code, retryAfter: e.retryAfter || 60 });
       return res.status(502).json({ error: e.message, upstreamStatus: e.status || null, endpoint: e.endpoint || null });
     }
     console.error('[salonone] unexpected error:', e);

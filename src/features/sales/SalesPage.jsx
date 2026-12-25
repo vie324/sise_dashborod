@@ -8,7 +8,7 @@ import Icon from '../../ui/Icon.jsx';
 import { yen, yenShort, num, pct, changeRate } from '../../lib/format.js';
 import { formatMonthJa, dayOfMonth, weekdayOf } from '../../../shared/dates.js';
 import { forecastMonthEnd } from '../../../shared/metrics.js';
-import { ScopeBar, DataWarnings } from '../shared/ScopeBar.jsx';
+import { ScopeBar, DataWarnings, LoadError } from '../shared/ScopeBar.jsx';
 import ConsumedBasisNote from '../shared/ConsumedBasisNote.jsx';
 import { currentQuery } from '../../app/router.js';
 import NewBreakdownCard from './NewBreakdownCard.jsx';
@@ -40,14 +40,19 @@ function Kpis({ data }) {
   );
 }
 
-function TrendCard({ trend, month }) {
-  if (!trend) return <Skeleton className="h-[320px] rounded-2xl" />;
+function TrendCard({ res, month }) {
+  const trend = res.shown;
+  if (!trend) {
+    return res.error
+      ? <Card title="施術消化売上の推移（月別）" icon="chart-column"><LoadError error={res.error} title="推移を取得できませんでした" className="" /></Card>
+      : <Skeleton className="h-[320px] rounded-2xl" />;
+  }
   const rows = trend.months.filter((m) => !m.future);
   // 施術消化売上の記録が無い月（SalonOne の売上分析の消化売上で埋めた月）
   const oldBasis = rows.filter((m) => m.consumedBasis === 'salonone');
   const data = rows.map((m) => ({ key: m.month, label: `${Number(m.month.slice(5))}月`, value: m.consumedSales, sub: `施術 ${num(m.treatmentCount)}回・新規 ${num(m.newCount)}名` }));
   return (
-    <Card title="施術消化売上の推移（月別）" icon="chart-column" subtitle={`直近${rows.length}ヶ月・${formatMonthJa(month)}を強調`}>
+    <Card title="施術消化売上の推移（月別）" icon="chart-column" subtitle={`直近${rows.length}ヶ月・${formatMonthJa(month)}を強調`} className={cx('transition-opacity', res.stale ? 'opacity-60' : '')}>
       <ColumnChart data={data} highlightKey={month} format={yenShort} height={220} ariaLabel="月別の施術消化売上" />
       <ChartTable
         columns={[
@@ -151,8 +156,8 @@ function StaffTable({ data }) {
 export default function SalesPage() {
   const { month, storeId } = useApp();
   const summary = useSummary(month, storeId);
-  // 6ヶ月（SalonOne の受付履歴は店舗・月ごとに取得するため、1分 60回の上限に収まる範囲）
-  const trend = useTrend(month, storeId, 6);
+  // 推移（6ヶ月）は、その月の数字を読めてから取る（同時に取ると SalonOne の 1分 60回の上限に当たる）
+  const trend = useTrend(summary.data ? month : null, storeId, 6);
   const data = summary.shown;
   // ホームの「新規数」から来たとき（#/sales?focus=new）は、新規の内訳までスクロールする
   const ready = !!data;
@@ -173,16 +178,16 @@ export default function SalesPage() {
           <NewBreakdownCard data={data} id="new-breakdown" />
           <UpcomingNewCard data={data} />
           <div className="grid gap-4 lg:grid-cols-2">
-            <TrendCard trend={trend.shown} month={month} />
+            <TrendCard res={trend} month={month} />
             <DailyCard data={data} />
           </div>
           <StaffTable data={data} />
           {data.store.treatmentCount === 0 ? (
             <Card><EmptyState icon="calendar-x" title={`${formatMonthJa(month)}の実績はまだありません`} /></Card>
           ) : null}
-          <p className="flex items-center gap-1.5 text-xs text-muted">
-            <Icon name="info" size={13} />
-            施術消化売上は施術 1回分の金額の合計です（都度・初回は払った施術代、サブスクは月額 ÷ 月の回数、回数券は購入額 ÷ 回数。プランの購入・失効・物販は含めません）。入金売上・施術数・新規数・既存数（2回目以降の来店）・契約数（新規のお客様のうち回数券・サブスクを契約した人数。後の月の契約も含む）は SalonOne の売上分析と同じ数字、新規の内訳・媒体別の契約率は受付履歴から集計しています。
+          <p className="flex items-start gap-1.5 text-xs leading-relaxed text-muted">
+            <Icon name="info" size={13} className="mt-0.5 shrink-0" />
+            施術消化売上は施術 1回分の金額の合計です（都度・初回は払った施術代、サブスクは月額 ÷ 月の回数、回数券は購入額 ÷ 回数。プランの購入・失効・物販は含めません）。入金売上（返金を差し引いた金額）・施術数・新規数（来店した日で数えます）・既存数（2回目以降の来店）・契約数（新規のお客様のうち回数券・サブスクを契約した人数。後の月の契約も含む）は SalonOne の売上分析と同じ数字、新規の内訳・媒体別の契約率は受付履歴から集計しています。
           </p>
         </div>
       )}

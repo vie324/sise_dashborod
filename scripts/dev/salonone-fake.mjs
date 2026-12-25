@@ -1,13 +1,14 @@
 // ============================================================
 // 疑似 SalonOne 分析API（ローカル開発・テスト用。本番では使わない）
 // ------------------------------------------------------------
-// https://salonone.net/api-docs の形（schema_version 2026-10-16）で、決まった数字を返す。
+// https://salonone.net/api-docs の形（schema_version 2026-12-17）で、決まった数字を返す。
 //   認証    X-SalonOne-Api-Key: test-key（違えば 401 unauthorized）
 //           test-key-pii は「個人情報を含める」キー（受付履歴に customer_name・memo が付く）
 //   明細    /shops /staffs /visit-sources（limit・cursor。1ページ 2件で返して続きを辿らせる）
 //   マーケ  /marketing/reception-history（shop_id 必須。1ページ 4件。from = to の 1日だけの取得は
 //           施術ツールの「本日のお客様」用に、その日の予約のサンプルを返す）
-//           /marketing/retention-summary /marketing/retention-customers（limit は受け付けない）
+//           /marketing/retention-summary
+//           /marketing/retention-customers（shop_id を省略すると全店舗。期間の初日に契約が続いていた人だけを返す）
 //
 // 単体で動かす:
 //   node scripts/dev/salonone-fake.mjs --port 4100
@@ -16,10 +17,12 @@
 
 import http from 'node:http';
 import { fileURLToPath } from 'node:url';
+import { addMonths, monthOf, todayJst } from '../../shared/dates.js';
 
 export const FAKE_KEY = 'test-key';
 export const FAKE_PII_KEY = 'test-key-pii';
 const BASE = '/api/analytics/v1';
+const SCHEMA_VERSION = '2026-12-17';
 
 const SHOPS = [
   { id: 101, brand_id: 11, name: '中央店', deleted_at: null },
@@ -53,7 +56,8 @@ const staffName = (id) => {
  *   施術 1回分の合計 37,000（10日の鈴木の来店は SalonOne の消化額が 0円のサブスクの来店 → 月2回プランの 1回分 6,000円。
  *   1回分は 6日の同じプランのお客様の来店で SalonOne が付けた 6,000円から）。物販 2,000円（7日・佐藤）を差し引いて 35,000
  *   佐藤（201）22,000 − 物販 2,000 = 20,000・4回 / 鈴木（202）15,000・3回
- *   新規（会計完了）3名: HPB（佐藤・サブスク契約）/ Instagram（鈴木・契約なし）/ 紹介（佐藤・入会のみ）
+ *   新規（「初回来店」の印 is_first_visit）3名: HPB（佐藤・サブスク契約）/ Instagram（鈴木・契約なし）/ 紹介（佐藤・入会のみ）。
+ *   予約・キャンセルには印が付かない（本物は、会計が済んでいない予約にも来店の時刻を過ぎると付く）
  * 駅前店（102）: 田中（203）消化 14,000・2回 / 現金 7,000
  */
 function receptionRows(shopId, month) {
@@ -62,7 +66,7 @@ function receptionRows(shopId, month) {
     appointment_id: o.id, shop_id: shopId, customer_id: o.customer, customer_number: `K${o.customer}`,
     received_at: at(1, '09:00'), reserved_at: at(o.day, o.hm), status: o.status || 'completed', cancel_type: o.cancelType || null,
     staff_id: o.staff, staff_name: staffName(o.staff), visit_source_id: o.sourceId || null, visit_source_name: o.source || null,
-    classification: o.cls || 'existing', joined: !!o.joined, plans: o.plans || [],
+    classification: o.cls || 'existing', is_first_visit: o.cls === 'new' && !o.status, joined: !!o.joined, payment_failed: false, plans: o.plans || [],
     amount: o.amount || 0, consumed_amount: o.consumed || 0,
     payment_method_name: o.method === undefined ? null : o.method, payment_splits: o.splits || [],
     // 予約のメニュー（SalonOne が返す時だけ。新規台帳はこれを出し、無ければダッシュボードのメニューから選ぶ）
@@ -121,7 +125,8 @@ function dayRows(shopId, date) {
     appointment_id: Number(`${p}${o.n}`), shop_id: shopId, customer_id: 80000 + o.n, customer_number: String(5000 + o.n),
     received_at: `${date}T09:00:00+09:00`, reserved_at: `${date}T${o.hm}:00+09:00`, status: o.status || 'booked', cancel_type: o.cancelType || null,
     staff_id: o.staff, staff_name: staffName(o.staff), visit_source_id: null, visit_source_name: o.source || null,
-    classification: o.cls || 'existing', joined: !!o.joined, plans: o.plans || [],
+    classification: o.cls || 'existing', is_first_visit: o.cls === 'new' && (o.status === 'completed' || o.status === 'checked_in'),
+    joined: !!o.joined, payment_failed: false, plans: o.plans || [],
     amount: o.amount || 0, consumed_amount: o.consumed || 0, payment_method_name: null, payment_splits: [],
     ...(o.menus ? { menus: o.menus } : {}),
     _name: o.name,
@@ -146,72 +151,127 @@ function dayRows(shopId, date) {
 }
 
 /**
- * 売上サマリ（売上分析）。受付履歴とわざと違う数字にしてある（SalonOne の数字が優先されることの確認用）:
- *   中央店: 失効益 5,000円（20日・佐藤）を含む消化売上 34,000 / 入金 98,000（返金 5,000 を差し引き）
- *           新規数 2（紹介で来た 4人目の新規客は SalonOne で「既存顧客として扱う」）/ リピート 4 / 購入数 1
+ * 売上サマリ（売上分析）。新規数は受付履歴の「初回来店」の印と同じ数。ほかは受付履歴とわざと違う数字にしてある
+ * （SalonOne の売上分析の数字が優先されることの確認用）:
+ *   中央店: 失効益 5,000円（20日・佐藤）を含む消化売上 34,000 / 入金 98,000（received_sales。20日の返金 5,000 を引く前の digest_sales は 103,000）
+ *           新規数 3 / リピート 3 / 来店 6（10日の 0円の来店を数えていない）/ 購入数 1
+ * 項目名は本物と同じく、全体（visit_count・new_visit_count）・日別（visit_count・new_count）・スタッフ別（treatment_count・new_count。
+ * リピート数は無い）で違う。日別には決済方法・媒体の内訳が付く
  */
 function salesSummary(shopId, month) {
   const d = (day) => `${month}-${String(day).padStart(2, '0')}`;
-  const row = (o) => ({
-    gross_sales: o.gross ?? o.digest ?? 0, consumed_sales: o.consumed ?? 0, digest_sales: o.digest ?? 0,
-    cancellation_fee_amount: 0, refund_amount: o.refund ?? 0, non_sales_refund_amount: 0,
-    new_visit_count: o.newCount ?? 0, repeat_visit_count: o.repeat ?? 0, customer_count: o.customers ?? 0,
-    cancel_count: o.cancel ?? 0, no_show_count: 0, treatment_count: o.treatments ?? 0, purchase_count: o.purchase ?? 0,
-    product_sales: o.product ?? 0,
+  const received = (o) => o.received ?? 0;
+  const refund = (o) => o.refund ?? 0;
+  const money = (o) => ({
+    gross_sales: received(o) + refund(o), digest_sales: received(o) + refund(o), received_sales: received(o), consumed_sales: o.consumed ?? 0,
+    recovered_sales: 0, cancellation_fee_amount: 0, refund_amount: refund(o), non_sales_refund_amount: 0,
+  });
+  const total = (o) => ({
+    ...money(o), new_visit_count: o.newCount ?? 0, repeat_visit_count: o.repeat ?? 0, visit_count: o.visits ?? 0, customer_count: o.customers ?? 0,
+    cancel_count: o.cancel ?? 0, no_show_count: 0, product_sales: o.product ?? 0, purchase_count: o.purchase ?? 0,
+    purchase_rate: o.newCount ? (o.purchase ?? 0) / o.newCount : 0,
+  });
+  const METHODS = { 現金: 41, クレジットカード: 43, PayPay: 44 };
+  const day = (n, o) => ({
+    date: d(n), ...money(o), visit_count: o.visits ?? 0, customer_count: o.visits ?? 0, cancel_count: 0,
+    new_count: o.source ? 1 : 0, repeat_count: (o.visits ?? 0) - (o.source ? 1 : 0),
+    payment_breakdown: Object.entries(o.paid || {}).map(([name, amount]) => ({ payment_method_id: METHODS[name], name, amount, is_sales: true })),
+    media_breakdown: o.source ? [{ visit_source_id: VISIT_SOURCES.find((v) => v.name === o.source).id, name: o.source, count: 1 }] : [],
+  });
+  const staff = (id, o) => ({
+    staff_id: id, staff_name: id ? staffName(id) : '未割当', ...money(o), product_sales: o.product ?? 0,
+    treatment_count: o.visits ?? 0, customer_count: o.customers ?? 0, new_count: o.newCount ?? 0, purchase_count: o.purchase ?? 0,
   });
   if (shopId === 101) {
     return {
-      ...row({ consumed: 34000, digest: 98000, refund: 5000, newCount: 2, repeat: 4, customers: 6, cancel: 1, treatments: 6, purchase: 1, product: 2000 }),
+      ...total({ consumed: 34000, received: 98000, refund: 5000, newCount: 3, repeat: 3, visits: 6, customers: 6, cancel: 1, purchase: 1, product: 2000 }),
       by_day: [
-        { date: d(2), ...row({ consumed: 8000, digest: 8000, repeat: 1, customers: 1, treatments: 1 }) },
-        { date: d(3), ...row({ consumed: 3000, digest: 53000, newCount: 1, customers: 1, treatments: 1, purchase: 1 }) },
-        { date: d(4), ...row({ consumed: 3000, digest: 3000, newCount: 1, customers: 1, treatments: 1 }) },
-        { date: d(6), ...row({ consumed: 6000, digest: 0, repeat: 1, customers: 1, treatments: 1 }) },
-        { date: d(7), ...row({ consumed: 6000, digest: 36000, repeat: 1, customers: 1, treatments: 1 }) },
-        { date: d(8), ...row({ consumed: 3000, digest: 3000, repeat: 1, customers: 1, treatments: 1 }) },
-        { date: d(20), ...row({ consumed: 5000, digest: -5000, refund: 5000 }) },
+        day(2, { consumed: 8000, received: 8000, visits: 1, paid: { 現金: 8000 } }),
+        day(3, { consumed: 3000, received: 53000, visits: 1, source: 'ホットペッパー', paid: { 現金: 3000, クレジットカード: 50000 } }),
+        day(4, { consumed: 3000, received: 3000, visits: 1, source: 'Instagram', paid: { 現金: 3000 } }),
+        day(6, { consumed: 6000, received: 0, visits: 1 }),
+        day(7, { consumed: 6000, received: 36000, visits: 1, paid: { クレジットカード: 36000 } }),
+        day(8, { consumed: 3000, received: 3000, visits: 1, source: '紹介', paid: { 現金: 3000 } }),
+        day(20, { consumed: 5000, received: -5000, refund: 5000, paid: { クレジットカード: -5000 } }),
       ],
       by_staff: [
-        { staff_id: 201, staff_name: '佐藤 美咲', ...row({ consumed: 25000, digest: 94000, newCount: 1, repeat: 3, customers: 4, treatments: 4, purchase: 1, product: 2000 }) },
-        { staff_id: 202, staff_name: '鈴木 健太', ...row({ consumed: 9000, digest: 3000, newCount: 1, repeat: 1, customers: 2, treatments: 2 }) },
-        { staff_id: null, staff_name: '未割当', ...row({ refund: 0 }) },
+        staff(201, { consumed: 25000, received: 94000, refund: 5000, newCount: 2, visits: 4, customers: 4, purchase: 1, product: 2000 }),
+        staff(202, { consumed: 9000, received: 3000, newCount: 1, visits: 2, customers: 2 }),
+        staff(null, {}),
       ],
     };
   }
   if (shopId === 102) {
     return {
-      ...row({ consumed: 14000, digest: 14000, repeat: 2, customers: 2, treatments: 2 }),
+      ...total({ consumed: 14000, received: 14000, repeat: 2, visits: 2, customers: 2 }),
       by_day: [
-        { date: d(2), ...row({ consumed: 7000, digest: 7000, repeat: 1, customers: 1, treatments: 1 }) },
-        { date: d(9), ...row({ consumed: 7000, digest: 7000, repeat: 1, customers: 1, treatments: 1 }) },
+        day(2, { consumed: 7000, received: 7000, visits: 1, paid: { PayPay: 7000 } }),
+        day(9, { consumed: 7000, received: 7000, visits: 1, paid: { 現金: 7000 } }),
       ],
-      by_staff: [{ staff_id: 203, staff_name: '田中 大輔', ...row({ consumed: 14000, digest: 14000, repeat: 2, customers: 2, treatments: 2 }) }],
+      by_staff: [staff(203, { consumed: 14000, received: 14000, visits: 2, customers: 2 })],
     };
   }
-  return { ...row({}), by_day: [], by_staff: [] };
+  return { ...total({}), by_day: [], by_staff: [] };
 }
 
+// 継続管理（サブスク）。customers: 今のお客様（months: 継続月数。null の 2人は受付履歴に 0円の来店があるお客様）
 const RETENTION = {
   101: {
     summary: {
       continuing_count: 40, follow_count: 6, attention_count: 4, churned_count: 30, balance_total: 1200000,
       next_month_subscription_sales: 380000,
+      cumulative_by_type: { subscription: { count: 5 } },
       previous_month: { continuing_count: 42, follow_count: 5, attention_count: 3, churned_count: 27, balance_total: 1150000 },
       change_rate: { continuing: -4.8, follow: 20, attention: 33.3, churned: 11.1, balance_total: 4.3 },
       threshold_days: 30,
     },
-    months: [2, 4, 6],
-    planCustomers: [9002, 9005],
+    customers: [{ id: 10100, months: 2 }, { id: 10101, months: 4 }, { id: 10102, months: 6, switched: true }, { id: 9002, months: null }, { id: 9005, months: null }],
   },
   102: {
-    summary: { continuing_count: 10, follow_count: 1, attention_count: 1, churned_count: 2, balance_total: 0, previous_month: { continuing_count: 12, follow_count: 0, attention_count: 0, churned_count: 2 } },
-    months: [1, 2],
+    summary: {
+      continuing_count: 10, follow_count: 1, attention_count: 1, churned_count: 2, balance_total: 0,
+      cumulative_by_type: { subscription: { count: 2 } },
+      previous_month: { continuing_count: 12, follow_count: 0, attention_count: 0, churned_count: 2 },
+    },
+    customers: [{ id: 10200, months: 1 }, { id: 10201, months: 2 }],
   },
 };
 
+/**
+ * 継続管理の顧客一覧。サブスクは 3ヶ月前の 10日に始めたことにして、本物と同じく
+ * 「期間の初日より前から契約が続いていた人」と「期間の中でプランを切り替えた人」だけを返す（3ヶ月前より前の期間は 0人）。
+ * 切り替えた人（switched）は契約が 2つあり、行の plan_name は両方が期間に入ると null（本物と同じ）
+ */
+function retentionCustomers(shopIds, from, to) {
+  const month = monthOf(todayJst());
+  const start = `${addMonths(month, -3)}-10`;
+  const change = `${addMonths(month, -1)}-10`;
+  const contract = (shopId, id, n, o) => ({
+    series_id: id * 10 + n, shop_id: shopId, billing_day: 10, cycle_days: null, stopped_at: null, is_new: n === 1, switch_kind: null,
+    payment_status: 'paid', forecast_amount: o.amount, remaining_sessions: null, ...o, is_current: !o.stopped_at,
+  });
+  const rows = [];
+  for (const shopId of shopIds) {
+    for (const c of (RETENTION[shopId] || { customers: [] }).customers) {
+      const all = c.switched
+        ? [contract(shopId, c.id, 1, { plan_name: '月1回プラン', amount: 7000, started_at: start, stopped_at: change }),
+          contract(shopId, c.id, 2, { plan_name: '月2回プラン', amount: 12000, started_at: change, switch_kind: 'upgrade' })]
+        : [contract(shopId, c.id, 1, { plan_name: '月2回プラン', amount: 12000, started_at: start })];
+      const inPeriod = all.filter((k) => (!k.stopped_at || k.stopped_at >= from) && (k.started_at < from || (k.switch_kind && k.started_at <= to)));
+      if (!inPeriod.length) continue;
+      rows.push({
+        customer_id: c.id, shop_id: shopId, kind: 'subscription', status: 'normal', payment_status: 'paid', plan_name: inPeriod.length === 1 ? inPeriod[0].plan_name : null,
+        contract_count: inPeriod.length, subscription_months: c.months, remaining_sessions: null, cumulative_sales: 12000 * (c.months || 0),
+        started_at: start, payment_at: `${month}-01`, last_visit_at: `${month}-05`, contracts: inPeriod,
+      });
+    }
+  }
+  return rows;
+}
+
 const json = (status, body) => ({ status, body });
 const error = (status, code, extra = {}) => json(status, { error: { code, error_id: `fake-${code}`, ...extra } });
-const meta = (returned, hasMore, next) => ({ returned, has_more: hasMore, next_cursor: hasMore ? next : null, pii_included: false, schema_version: '2026-10-16', server_time: new Date().toISOString() });
+const meta = (returned, hasMore, next) => ({ returned, has_more: hasMore, next_cursor: hasMore ? next : null, pii_included: false, schema_version: SCHEMA_VERSION, server_time: new Date().toISOString() });
 
 function paginate(rows, url, pageSize) {
   const limit = Math.min(Number(url.searchParams.get('limit') || 200), 1000);
@@ -240,7 +300,7 @@ export function fakeSalonOne(url, headers = {}) {
   const path = url.pathname.slice(BASE.length);
   switch (path) {
     case '/meta':
-      return json(200, { data: { brand_id: 11, brand_name: "si'se", key_name: '社内分析ダッシュボード', pii_included: false, user_auth_required: false, schema_version: '2026-10-16' } });
+      return json(200, { data: { brand_id: 11, brand_name: "si'se", key_name: '社内分析ダッシュボード', pii_included: false, user_auth_required: false, schema_version: SCHEMA_VERSION } });
     case '/shops':
       return paginate(SHOPS, url, 2);
     case '/staffs':
@@ -256,7 +316,7 @@ export function fakeSalonOne(url, headers = {}) {
     }
     case '/marketing/reception-history': {
       const shopId = requireShop(url);
-      if (!shopId) return error(400, 'invalid_request', { fields: ['shop_id'] });
+      if (!shopId) return error(422, 'invalid_request', { fields: ['shop_id'] });
       const from = url.searchParams.get('from') || '';
       const to = url.searchParams.get('to') || '';
       if (!/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to)) return error(400, 'invalid_request', { fields: ['from', 'to'] });
@@ -275,21 +335,11 @@ export function fakeSalonOne(url, headers = {}) {
       return json(200, { data: r ? r.summary : { continuing_count: 0, follow_count: 0, attention_count: 0, churned_count: 0 } });
     }
     case '/marketing/retention-customers': {
-      if (url.searchParams.has('limit')) return error(400, 'invalid_request', { fields: ['limit'] });
-      const shopId = requireShop(url);
-      const r = RETENTION[shopId];
-      const rows = (r ? r.months : []).map((m, i) => ({
-        customer_id: shopId * 100 + i, shop_id: shopId, status: 'normal', plan_name: '月2回プラン', subscription_months: m,
-        remaining_sessions: null, service_balance: 0, cumulative_sales: 50000 * (m + 1), payment_at: '2026-10-01', last_visit_at: '2026-10-05',
-      }));
-      // 受付履歴のお客様のプラン（施術 1回分の金額に使う。継続月数が無いので平均継続期間には入らない）
-      for (const id of (r && r.planCustomers) || []) {
-        rows.push({
-          customer_id: id, shop_id: shopId, status: 'normal', plan_name: '月2回プラン', subscription_months: null,
-          remaining_sessions: null, service_balance: 0, cumulative_sales: 0, payment_at: '2026-10-01', last_visit_at: '2026-10-06',
-        });
-      }
-      return json(200, { data: rows, meta: meta(rows.length, false) });
+      const from = url.searchParams.get('from') || '';
+      const to = url.searchParams.get('to') || '';
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to)) return error(422, 'invalid_request', { fields: ['from', 'to'] });
+      const shopIds = url.searchParams.has('shop_id') ? [requireShop(url)] : SHOPS.map((s) => s.id);
+      return paginate(retentionCustomers(shopIds, from, to), url, 1000);
     }
     default:
       return error(404, 'not_found');

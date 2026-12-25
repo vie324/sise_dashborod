@@ -13,9 +13,13 @@
 //   salonone.retentionSnapshots : { 'YYYY-MM': { [SalonOne店舗ID]: 継続指標 } }
 //       継続管理の値は「取得した時点」のものしか取れないため、当月分を取得するたびに保存し、
 //       過去の月はここに残った値（その月の最後の取得時点）を使う。
-//   incentive.consumption : { 'YYYY-MM': { shops: { [SalonOne店舗ID]: 施術消化売上 }, staff: { [SalonOneスタッフID]: 施術消化売上 }, at } }
+//   incentive.consumption : { 'YYYY-MM': { shops: { [SalonOne店舗ID]: 施術消化売上 }, staff: { [SalonOneスタッフID]: 施術消化売上 }, at, v } }
 //       推移のグラフ用。施術消化売上は受付履歴から計算するため、推移で毎月の受付履歴を取らずに済むように残す。
-//       スタッフごとの金額を含むので 'incentive.'（/api/db の dashConfig からは読み書きできない）に置く
+//       v は計算方法の版（CONSUMPTION_VERSION）。全店舗を計算し直す毎日の Cron だけが付け、前の版の月は Cron が計算し直す
+//   incentive.sales.YYYY-MM : { v, shops: { [SalonOne店舗ID]: { at, value: 売上サマリ（日別は除く） } } }
+//       推移のグラフ用の売上サマリの記録（2ヶ月以上前の月）。推移で 店舗 × 月 の数だけ SalonOne を呼ぶと、
+//       それだけで利用上限（1分 60回）に当たるため。その月を SalonOne から取り直すたびに上書きする
+//   （'incentive.' で始まる記録はスタッフごとの金額を含むので、/api/db の dashConfig からは読み書きできない）
 // デモモードでは SalonOne 側の ID = ダッシュボード側の ID として扱う。
 // ============================================================
 
@@ -26,15 +30,19 @@ import {
 } from './client.js';
 import {
   normalizeShop, normalizeStaff, normalizeVisitSourceName, normalizeReception, normalizeRetention,
-  normalizeSalesSummary, contractsFromReceptions, normalizeVisit, normalizeRetentionPlans,
+  normalizeSalesSummary, contractsFromReceptions, normalizeVisit, normalizeRetentionPlans, normalizeRetentionCustomer, mergeRetentionCustomers,
 } from './normalize.js';
-import { valueReceptions } from '../../../shared/consumption.js';
+import { valueReceptions, needsCustomerPlan } from '../../../shared/consumption.js';
 import { demoMaster, simulateDemo, DEMO_SOURCES } from './demo.js';
-import { monthRange, monthOf, monthsBetween, todayJst, addDays } from '../../../shared/dates.js';
+import { monthRange, monthOf, monthsBetween, todayJst, addMonths } from '../../../shared/dates.js';
 
 export const RETENTION_KEY = 'salonone.retentionSnapshots';
 export const PLAN_UNITS_KEY = 'salonone.planUnits';
 export const CONSUMPTION_KEY = 'incentive.consumption';
+// 施術消化売上の計算方法の版。shared/consumption.js の決め方を変えたら上げる（毎日の Cron が過去の月を計算し直す）
+export const CONSUMPTION_VERSION = 2;
+export const SALES_RECORD_PREFIX = 'incentive.sales.';
+const SALES_RECORD_VERSION = 1;
 // 店舗の合算: ダッシュボードの 1店舗に足す SalonOne の店舗（同じ住所・同じスタッフの別ブランドの店舗。例: 大和店に titi 大和店）
 export const SHOP_MERGE_KEY = 'salonone.shopMerge';
 // スタッフの合算: SalonOne のスタッフの実績を、別のスタッフの実績として数える（例: titi 大和店の「サロン」→ 天野）
@@ -60,6 +68,30 @@ export function staffAliasOf(appCtx, master) {
     }
   }
   return out;
+}
+
+/**
+ * 同じ店舗（店舗の合算で足した店舗も）に、同じ名前の SalonOne のスタッフが 2人以上いるもの（合算済みは除く）。
+ * 同じ人が別ブランドの店舗のスタッフとしても登録されていると、実績もインセンティブの判定も分かれてしまう
+ * @param {{ mode:string, staff:Array }} master staff は合算したスタッフを除いた一覧
+ * @returns {Array<{ name:string, target:string, aliases:string[] }>} target: 合算先の候補（店舗の対応付けの店舗のスタッフ）
+ */
+export function splitStaffOf(master, mapping) {
+  if (master.mode === 'demo') return [];
+  const groups = new Map();
+  for (const s of master.staff) {
+    const storeId = mapping.shopToStore.get(String(s.shopId || ''));
+    const name = String(s.name || '').normalize('NFKC').replace(/\s+/g, '');
+    if (!storeId || !name) continue;
+    const key = `${storeId}|${name}`;
+    const g = groups.get(key) || { storeId, list: [] };
+    g.list.push(s);
+    groups.set(key, g);
+  }
+  return [...groups.values()].filter((g) => g.list.length > 1).map(({ storeId, list }) => {
+    const target = list.find((s) => String(s.shopId) === mapping.storeToShop.get(storeId)) || list[0];
+    return { name: target.name, target: String(target.id), aliases: list.filter((s) => s !== target).map((s) => String(s.id)) };
+  });
 }
 
 /** 受付・売上サマリのスタッフを合算先のスタッフにする（キャッシュの値は書き換えない） */
@@ -137,7 +169,7 @@ const TTL_PREVIOUS = 30 * 60 * 1000;
 const TTL_OLDER = 6 * 60 * 60 * 1000;
 const TTL_MASTER = 30 * 60 * 1000;
 const TTL_RETENTION = 30 * 60 * 1000;
-const TTL_TENURE = 6 * 60 * 60 * 1000;
+const TTL_MEMBERS = 6 * 60 * 60 * 1000;
 // 施術ツールの「本日のお客様」。受付で予約が入る・来店になるのを早めに映すため短め
 // （画面は 1分ごとに読み直す。同じ店舗を何台で開いていても SalonOne を呼ぶのは 50秒に 1回）
 const TTL_DAY = 50 * 1000;
@@ -317,54 +349,90 @@ function shopMonthReceptions(cfg, shopId, month, asOf, refresh) {
   }, refresh);
 }
 
+/** 1回だけ実行して結果を使い回す（使う所が無ければ取りに行かない） */
+const once = (fn) => {
+  let job = null;
+  return () => { job = job || fn(); return job; };
+};
+
 /**
- * 1店舗の継続指標（サブスク。取得時点の値）
- * 人数は 30分ごと、平均継続期間（顧客一覧。ゆっくりしか変わらない）は 6時間ごとに取り直す。
- * 顧客一覧のプラン名が「都度払い」のキーワードに当たるお客様は会員数・平均継続期間に入れない。
+ * サブスクのお客様（全店舗。直近 1年に契約の続いていた人）。平均継続期間と、施術 1回分の金額（消化額が 0円の来店のお客様のプラン）に使う。
+ * SalonOne の顧客一覧は「期間の初日に契約が続いていた人」だけを返す（期間を 1年にすると、1年前から続いている人しか出ない）ため、
+ * 今日の一覧と月ごとの一覧（直近 12ヶ月。0人の月まで）を合わせて全員をそろえる。1回の取得で全店舗の分が返る
+ * @param {{ refresh?:boolean|number, allMonths?:boolean }} [opts] refresh は cached と同じ。取り直すのは今日と当月の一覧だけ
+ *   （終わった月の一覧は変わらない）。allMonths（インセンティブの確定）ならすべての月
+ * @returns {Promise<{ value:{ customers:Array, fromStart:boolean }, fetchedAt:number, stale:boolean, error?:string }>}
+ *   fromStart: サブスクを始めた時からの全員がそろっている（0人の月まで届いた）
  */
-async function shopRetention(cfg, shopId, asOf, refresh, { payPerVisitPattern } = {}) {
-  const [summary, customers] = await Promise.all([
-    cached(`ret:${shopId}`, TTL_RETENTION, () => fetchRetentionSummary(cfg, { from: monthRange(monthOf(asOf)).from, to: asOf, shopId }), refresh),
-    shopCustomers(cfg, shopId, asOf, refresh),
-  ]);
+async function loadMembers(cfg, asOf, { refresh = false, allMonths = false } = {}) {
+  const list = (from, to, again) => cached(`members:${from}:${to}`, TTL_MEMBERS, async () => (
+    (await fetchRetentionCustomers(cfg, { from, to })).map(normalizeRetentionCustomer)
+  ), again);
+  const monthsBack = (from) => Promise.all([0, 1, 2, 3].map((i) => {
+    const { from: first, to: last } = monthRange(addMonths(monthOf(asOf), -(from + i)));
+    return list(first, last < asOf ? last : asOf, from + i === 0 || allMonths ? refresh : false);
+  }));
+  const isEmpty = (r) => r.value.length === 0;
+  const [today, latest] = await Promise.all([list(asOf, asOf, refresh), monthsBack(0)]);
+  const lists = [...latest];
+  while (lists.length < 12 && !lists.some(isEmpty)) lists.push(...await monthsBack(lists.length));
+  const all = [today, ...lists];
   return {
-    value: { ...normalizeRetention(summary.value, customers.value, { payPerVisitPattern }), asOf },
-    fetchedAt: Math.min(summary.fetchedAt, customers.fetchedAt),
-    freshAt: summary.fetchedAt,
-    stale: summary.stale || customers.stale,
-    error: summary.error || customers.error,
+    value: { customers: mergeRetentionCustomers(all.map((r) => r.value)), fromStart: lists.some(isEmpty) },
+    fetchedAt: Math.min(...all.map((r) => r.fetchedAt)),
+    stale: all.some((r) => r.stale),
+    error: (all.find((r) => r.error) || {}).error,
   };
 }
 
 /**
- * 1店舗の継続管理の顧客一覧（直近 1年にサブスクの支払いがあったお客様。1人がプランごとに複数行）。
- * 平均継続期間と、施術 1回分の金額（消化額が 0円の来店のお客様のプラン）に使う。ゆっくりしか変わらないので 6時間ごと
+ * 1店舗の継続指標（サブスク。取得時点の値）
+ * 人数は 30分ごと、平均継続期間（お客様の一覧。ゆっくりしか変わらない）は 6時間ごとに取り直す。
+ * プラン名が「都度払い」のキーワードに当たるお客様は会員数・平均継続期間に入れない。
+ * @param {() => Promise} members loadMembers（全店舗の分を 1回だけ取る）
  */
-function shopCustomers(cfg, shopId, asOf, refresh) {
-  return cached(`tenure:${shopId}`, TTL_TENURE, () => fetchRetentionCustomers(cfg, { from: addDays(asOf, -365), to: asOf, shopId }), refresh);
+async function shopRetention(cfg, shopId, asOf, refresh, { payPerVisitPattern, members }) {
+  const [summary, all] = await Promise.all([
+    cached(`ret:${shopId}`, TTL_RETENTION, () => fetchRetentionSummary(cfg, { from: monthRange(monthOf(asOf)).from, to: asOf, shopId }), refresh),
+    members(),
+  ]);
+  const customers = all.value.customers.filter((c) => c.shopId === String(shopId));
+  return {
+    value: { ...normalizeRetention(summary.value, customers, { payPerVisitPattern, fromStart: all.value.fromStart }), asOf },
+    fetchedAt: Math.min(summary.fetchedAt, all.fetchedAt),
+    freshAt: summary.fetchedAt,
+    stale: summary.stale || all.stale,
+    error: summary.error || all.error,
+  };
 }
 
-/** 施術 1回分の金額を付けるのに、お客様のプランが要る受付（会計完了・SalonOne の消化額が 0円・プランの購入が無い） */
-const needsPlan = (r) => r.status === 'completed' && !(Number(r.consumedAmount) > 0) && !r.billing
-  && !(r.plans || []).some((p) => p.kind === 'subscription' || p.kind === 'ticket');
-
 /**
- * 受付に施術 1回分の金額を付ける（shared/consumption.js）。お客様のプランは、消化額が 0円の来店のある店舗の
- * 継続管理の顧客一覧から取る（取れなかった店舗は注意を返す）
+ * 受付に施術 1回分の金額を付ける（shared/consumption.js）。お客様のプランは、消化額が 0円の来店がある時だけ
+ * 継続管理の顧客一覧から取る（取れなかった時は注意を返す）
+ * @param {(() => Promise)|null} members loadMembers。デモは null
  */
-async function valueTreatments(cfg, appCtx, receptions, { asOf, refresh, live }) {
-  const shops = live ? [...new Set(receptions.filter(needsPlan).map((r) => r.shopId))] : [];
-  const results = await Promise.all(shops.map((shopId) => shopCustomers(cfg, shopId, asOf, refresh)
-    .then((r) => ({ shopId, ...r }), (e) => ({ shopId, failed: e }))));
-  const retentionPlans = results.flatMap((r) => (r.failed ? [] : normalizeRetentionPlans(r.value)));
-  const valued = valueReceptions(receptions, { retentionPlans, overrides: appCtx.config[PLAN_UNITS_KEY] || {} });
-  const failed = results.filter((r) => r.failed);
+async function valueTreatments(appCtx, receptions, members) {
+  let list = null;
+  let failed = null;
+  if (members && receptions.some(needsCustomerPlan)) {
+    try {
+      list = await members();
+    } catch (e) {
+      // 利用上限なら、画面が 1分ほど後に読み直す（1回分の金額が付いていない数字を出さない。loadDataset と同じ）
+      if (e.code === 'rate_limited') throw e;
+      failed = e;
+    }
+  }
+  const valued = valueReceptions(receptions, {
+    retentionPlans: list ? normalizeRetentionPlans(list.value.customers) : [],
+    overrides: appCtx.config[PLAN_UNITS_KEY] || {},
+  });
   return {
     receptions: valued.receptions,
     consumption: { units: [...valued.units.values()], stats: valued.stats },
-    stale: results.filter((r) => !r.failed && r.stale).map((r) => ({ fetchedAt: r.fetchedAt, error: r.error })),
-    warning: failed.length
-      ? { code: 'consumption', message: `継続管理の顧客一覧を取得できなかった店舗があるため、SalonOne の消化額が 0円のサブスクの来店に 1回分の金額を付けられていない可能性があります: ${failed[0].failed.message.replace(/^SalonOne API エラー \([^)]*\): /, '')}` }
+    stale: list && list.stale ? [{ fetchedAt: list.fetchedAt, error: list.error }] : [],
+    warning: failed
+      ? { code: 'consumption', message: `継続管理の顧客一覧を取得できなかったため、SalonOne の消化額が 0円のサブスクの来店に 1回分の金額を付けられていない可能性があります: ${failed.message.replace(/^SalonOne API エラー \([^)]*\): /, '')}` }
       : null,
   };
 }
@@ -399,21 +467,55 @@ async function saveRetentionSnapshots(month, byShop) {
  * 月ごとの施術消化売上を記録する（店舗・スタッフごとに上書き。24ヶ月分）。
  * 同じ値なら書かない（画面を開くたびに書き込まないように）
  * @param {Object} current 読み込み済みの記録（appCtx.config[CONSUMPTION_KEY]）。差が無いか見るだけ
+ * @param {{ complete?:boolean }} [opts] complete: 全店舗・全スタッフの分を計算した（毎日の Cron）。同じ値でも版と日時を付けて書く
  * @returns {Promise<boolean>} 書いたか
  */
-export async function saveConsumptionSnapshot(month, { shops = {}, staff = {} }, current = null) {
+export async function saveConsumptionSnapshot(month, { shops = {}, staff = {} }, current = null, { complete = false } = {}) {
   const prev = current && current[month];
   const same = (a, b) => Object.entries(a).every(([k, v]) => b && b[k] === v);
-  if (prev && same(shops, prev.shops) && same(staff, prev.staff)) return false;
+  if (!complete && prev && same(shops, prev.shops) && same(staff, prev.staff)) return false;
   const { data, error } = await supabase.from('dash_config').select('value').eq('key', CONSUMPTION_KEY).maybeSingle();
   if (error) throw error;
   const all = (data && data.value && typeof data.value === 'object') ? data.value : {};
   const was = all[month] || {};
-  all[month] = { shops: { ...(was.shops || {}), ...shops }, staff: { ...(was.staff || {}), ...staff }, at: new Date().toISOString() };
+  all[month] = {
+    shops: { ...(was.shops || {}), ...shops }, staff: { ...(was.staff || {}), ...staff }, at: new Date().toISOString(),
+    v: complete ? CONSUMPTION_VERSION : was.v || 1,
+  };
   const value = Object.fromEntries(Object.keys(all).sort().slice(-24).map((k) => [k, all[k]]));
   const { error: e2 } = await supabase.from('dash_config').upsert({ key: CONSUMPTION_KEY, value }, { onConflict: 'key' });
   if (e2) throw e2;
   return true;
+}
+
+/** 売上サマリの記録（推移のグラフ用）→ { [月]: { [SalonOne店舗ID]: { at, value } } }。読めない時は空（SalonOne から取る） */
+async function loadSalesRecords(months) {
+  if (!months.length) return {};
+  try {
+    const { data, error } = await supabase.from('dash_config').select('key, value').in('key', months.map((m) => SALES_RECORD_PREFIX + m));
+    if (error) throw error;
+    return Object.fromEntries((data || []).filter((r) => r.value && r.value.v === SALES_RECORD_VERSION)
+      .map((r) => [String(r.key).slice(SALES_RECORD_PREFIX.length), r.value.shops || {}]));
+  } catch (e) {
+    console.warn('[salonone] sales records load failed:', e.message);
+    return {};
+  }
+}
+
+/** SalonOne から取った売上サマリを月ごとに残す（店舗ごとに上書き。日別は推移で使わないので除く） */
+async function saveSalesRecords(results) {
+  const byMonth = new Map();
+  for (const r of results) byMonth.set(r.m, [...(byMonth.get(r.m) || []), r]);
+  await Promise.all([...byMonth].map(async ([month, rows]) => {
+    try {
+      const shops = { ...((await loadSalesRecords([month]))[month] || {}) };
+      for (const r of rows) shops[r.shopId] = { at: new Date(r.fetchedAt).toISOString(), value: { ...r.value, daily: null } };
+      const { error } = await supabase.from('dash_config').upsert({ key: SALES_RECORD_PREFIX + month, value: { v: SALES_RECORD_VERSION, shops } }, { onConflict: 'key' });
+      if (error) throw error;
+    } catch (e) {
+      console.warn('[salonone] sales records save failed:', e.message);
+    }
+  }));
 }
 
 /**
@@ -431,7 +533,8 @@ export async function snapshotRetention() {
   const asOf = todayJst();
   const month = monthOf(asOf);
   const { payPerVisitPattern } = planPatterns(appCtx);
-  const results = await Promise.all(master.shops.map((s) => shopRetention(cfg, s.id, asOf, true, { payPerVisitPattern })
+  const members = once(() => loadMembers(cfg, asOf, { refresh: true }));
+  const results = await Promise.all(master.shops.map((s) => shopRetention(cfg, s.id, asOf, true, { payPerVisitPattern, members })
     .then((r) => ({ shopId: s.id, ...r }), (e) => ({ shopId: s.id, failed: e }))));
   const fresh = {};
   const failed = [];
@@ -450,20 +553,23 @@ export async function snapshotRetention() {
  * @param {string[]} opts.months 集計する月（売上サマリ + 受付履歴）
  * @param {string[]} [opts.receptionMonths] 受付履歴だけ要る月（後の月の契約・前の月のキャンセルを見るため）
  * @param {boolean} [opts.receptions=true] 受付履歴を取るか（推移は売上サマリだけで足りるので false）
- * @param {boolean} [opts.summaries=true] 売上サマリを取るか（出納帳の現金売上は受付履歴だけで足りるので false）
+ * @param {boolean} [opts.summaries=true] 売上サマリを取るか（新規台帳などは受付履歴だけで足りるので false）
+ * @param {boolean} [opts.treatments] 受付履歴に施術 1回分の金額を付けるか（省略時は summaries と同じ。出納帳の現金売上には要らない）
  * @param {boolean} [opts.retention=true] 当月の継続管理を取るか
+ * @param {boolean} [opts.recorded=false] 推移用。2ヶ月以上前の月の売上サマリ（日別は無い）と、今日取得した継続指標は、記録があればそれを使う
  * @param {string[]} [opts.shopIds] すべてを取る SalonOne 店舗（省略時は全店舗）。権限による絞り込みは呼び出し側で行う
  * @param {string[]} [opts.otherShopIds] スタッフの実績のためだけに見る店舗（ヘルプで入った分）。売上サマリを取り、
  *   そのスタッフ別に staffIds のスタッフがいる店舗だけ受付履歴も取る。取れなくても画面は出す（注意を返す）
  * @param {Set<string>} [opts.staffIds] otherShopIds の受付履歴を取るか決めるスタッフ（SalonOne のスタッフ ID）
  * @param {boolean} [opts.unlistedStaff] SalonOne のスタッフ一覧に無い（辞めた）スタッフで、shopIds の店舗に実績のある人も staffIds に加える
  * @param {string[]} [opts.retentionShopIds] 継続管理も取る otherShopIds（スタッフの所属店舗）
- * @param {boolean} [opts.refresh] 当月・前月を SalonOne から取り直す
+ * @param {boolean|number} [opts.refresh] 当月・前月を SalonOne から取り直す（数値: その ms 以内に取りに行ったものはそのまま使う）
  * @param {number} [opts.refreshOlderThan] すべての月で、この ms より前に取得したものを取り直す（インセンティブの確定）
  * @returns {Promise<{ mode, receptions, contracts, salesSummaries, retentionOverrides, retentionFromContracts, receptionsLoaded, asOf, stale, warnings, fetchedAt }>}
  */
 export async function loadDataset(appCtx, master, {
-  months, receptionMonths = [], receptions: withReceptions = true, summaries: withSummaries = true, retention: withRetention = true,
+  months, receptionMonths = [], receptions: withReceptions = true, summaries: withSummaries = true, treatments = withSummaries,
+  retention: withRetention = true, recorded = false,
   shopIds, otherShopIds = [], staffIds = null, unlistedStaff = false, retentionShopIds = [], refresh, refreshOlderThan = null,
 } = {}) {
   const asOf = todayJst();
@@ -473,7 +579,7 @@ export async function loadDataset(appCtx, master, {
   if (master.mode === 'demo') {
     const all = [...new Set([...wanted, ...receptionMonths])].filter(notFuture);
     const sim = simulateDemo({ shops: master.shops, staff: master.staff, months: all, asOf });
-    const valued = await valueTreatments(null, appCtx, sim.receptions, { asOf, live: false });
+    const valued = await valueTreatments(appCtx, sim.receptions, null);
     return {
       mode: 'demo', receptions: valued.receptions, contracts: sim.contracts, salesSummaries: {}, retentionOverrides: {},
       retentionFromContracts: true, receptionsLoaded: true, asOf, stale: [], warnings: [], fetchedAt: Date.now(),
@@ -490,10 +596,21 @@ export async function loadDataset(appCtx, master, {
   // 更新ボタンで取り直すのは当月と前月だけ（締まった月は長めのキャッシュのまま）。
   // 確定の時はすべての月で、少し前（refreshOlderThan）より前に取得したものを取り直す
   const recent = (m) => monthsBetween(m, current) <= 1;
-  const refreshFor = (m) => (typeof refreshOlderThan === 'number' ? refreshOlderThan : !!refresh && recent(m));
+  const refreshFor = (m) => (typeof refreshOlderThan === 'number' ? refreshOlderThan : (recent(m) && refresh) || false);
   const recMonths = withReceptions ? [...new Set([...wanted, ...receptionMonths])].filter(notFuture) : [];
-  const recJob = (m, shopId) => shopMonthReceptions(cfg, shopId, m, asOf, refreshFor(m));
-  const sumJob = (m, shopId) => shopMonthSummary(cfg, shopId, m, asOf, refreshFor(m)).then((r) => ({ m, shopId, ...r }), (e) => ({ m, shopId, failed: e }));
+  const recJob = (m, shopId) => shopMonthReceptions(cfg, shopId, m, asOf, refreshFor(m)).then((r) => ({ m, shopId, ...r }), (e) => ({ m, shopId, failed: e }));
+  // 売上サマリの記録があるのは、数字がほとんど変わらない 2ヶ月以上前の月だけ
+  const isOld = (m) => monthsBetween(m, current) >= 2;
+  const records = recorded && withSummaries && !appCtx.dbError ? await loadSalesRecords(wanted.filter(isOld)) : {};
+  const sumJob = async (m, shopId) => {
+    const rec = records[m] && records[m][shopId];
+    if (rec && rec.value) return { m, shopId, value: rec.value, fetchedAt: Date.parse(rec.at), stale: false };
+    try {
+      return { m, shopId, ...await shopMonthSummary(cfg, shopId, m, asOf, refreshFor(m)) };
+    } catch (e) {
+      return { m, shopId, failed: e };
+    }
+  };
   const sumJobs = [];
   const otherSumJobs = [];
   for (const m of withSummaries ? wanted : []) {
@@ -503,9 +620,12 @@ export async function loadDataset(appCtx, master, {
   const recJobs = [];
   for (const m of recMonths) for (const shopId of targets) recJobs.push(recJob(m, shopId));
   const { payPerVisitPattern } = planPatterns(appCtx);
+  const members = once(() => loadMembers(cfg, asOf, typeof refreshOlderThan === 'number' ? { refresh: refreshOlderThan, allMonths: true } : { refresh }));
   const retTargets = [...new Set([...targets, ...(retentionShopIds || []).map(String).filter((id) => others.includes(id))])];
+  const savedRetention = (appCtx.config[RETENTION_KEY] || {})[current] || {};
+  const fromRecord = (shopId) => recorded && !!savedRetention[shopId] && savedRetention[shopId].asOf === asOf;
   const retJobs = withRetention && wanted.includes(current)
-    ? retTargets.map((shopId) => shopRetention(cfg, shopId, asOf, refresh, { payPerVisitPattern }).then((r) => ({ shopId, ...r }), (e) => ({ shopId, failed: e })))
+    ? retTargets.filter((shopId) => !fromRecord(shopId)).map((shopId) => shopRetention(cfg, shopId, asOf, refresh, { payPerVisitPattern, members }).then((r) => ({ shopId, ...r }), (e) => ({ shopId, failed: e })))
     : [];
   // 他の店舗: 売上サマリのスタッフ別に対象のスタッフがいる店舗だけ受付履歴を取る（ヘルプが無ければ売上サマリだけで済む）
   const otherJob = (async () => {
@@ -531,10 +651,18 @@ export async function loadDataset(appCtx, master, {
       if (!rows || !want || rows.some((x) => want.has(String(aka.id(x.staffId))))) need.add(r.shopId);
     }
     const jobs = [];
-    for (const shopId of need) for (const m of recMonths) jobs.push(recJob(m, shopId).catch((e) => ({ m, shopId, failed: e })));
+    for (const shopId of need) for (const m of recMonths) jobs.push(recJob(m, shopId));
     return { sums, recs: await Promise.all(jobs) };
   })();
   const [sumResults, recResults, retResults, other] = await Promise.all([Promise.all(sumJobs), Promise.all(recJobs), Promise.all(retJobs), otherJob]);
+  const freshOld = [...sumResults, ...other.sums].filter((r) => !r.failed && !r.stale && r.fetchedAt >= startedAt && isOld(r.m));
+  if (freshOld.length && !appCtx.dbError) await saveSalesRecords(freshOld);
+  // 利用上限に当たって取れなかったものがあれば、数字を出さずに失敗にする。受付履歴からの集計や、足りないままの合計で
+  // 埋めると SalonOne と合わない数字になるため。取れた分はキャッシュに残り、画面が 1分ほど後に自動で読み直す
+  const limited = [...sumResults, ...recResults, ...retResults, ...other.sums, ...other.recs].find((r) => r.failed && r.failed.code === 'rate_limited');
+  if (limited) throw limited.failed;
+  const recFailed = recResults.find((r) => r.failed);
+  if (recFailed) throw recFailed.failed;
 
   const warnings = [];
   const salesSummaries = Object.fromEntries(wanted.map((m) => [m, {}]));
@@ -546,7 +674,10 @@ export async function loadDataset(appCtx, master, {
     if (failedSummaries.every((r) => r.failed && r.failed.code === 'unauthorized')) throw first;
     warnings.push({ code: 'salesSummary', message: `SalonOne の売上分析を取得できなかったため、受付履歴から集計しています（SalonOne の画面と数字が少しずれます）: ${first.message.replace(/^SalonOne API エラー \([^)]*\): /, '')}` });
     if (!withReceptions) {
-      recResults.push(...await Promise.all(failedSummaries.map((r) => recJob(r.m, r.shopId))));
+      const extra = await Promise.all(failedSummaries.map((r) => recJob(r.m, r.shopId)));
+      const bad = extra.find((r) => r.failed);
+      if (bad) throw bad.failed;
+      recResults.push(...extra);
     }
   }
   // 他の店舗は取れなくても画面は出す（ヘルプで入った分がスタッフの実績に入っていないかもしれないと知らせる）
@@ -563,8 +694,8 @@ export async function loadDataset(appCtx, master, {
   const stale = loaded.filter((r) => r.stale).map((r) => ({ fetchedAt: r.fetchedAt, error: r.error }));
   // 施術 1回分の金額（売上を集計する時だけ。出納帳・来店経由の一覧は SalonOne の値のまま）
   let consumption = null;
-  if (withSummaries && receptions.length) {
-    const valued = await valueTreatments(cfg, appCtx, receptions, { asOf, refresh: typeof refreshOlderThan === 'number' ? refreshOlderThan : refresh, live: true });
+  if (treatments && receptions.length) {
+    const valued = await valueTreatments(appCtx, receptions, members);
     receptions = valued.receptions;
     consumption = valued.consumption;
     stale.push(...valued.stale);

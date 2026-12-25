@@ -50,6 +50,7 @@ function LeadCard({ row, showStore, onOpen }) {
           <Badge tone="brand" icon="route">{row.sourceName || '媒体なし'}</Badge>
           {row.sourceName && row.channelLabel !== row.sourceName ? <span className="text-[11px] text-muted">→ {row.channelLabel}</span> : null}
           {row.staffName ? <Badge tone="neutral" icon="user">{row.staffName}</Badge> : null}
+          {row.settled === false ? <Badge tone="warn" icon="clock">会計前</Badge> : null}
         </span>
         <span className="text-[13px] text-ink-2">
           <span className="text-muted">メニュー </span>{menu || <span className="text-muted">未記録</span>}
@@ -272,7 +273,7 @@ function LeadList({ month, storeId }) {
           {shown.length === 0 ? (
             <Card>
               <EmptyState icon="user-plus" title={rows.length ? 'この絞り込みに当てはまるお客様はいません' : 'この月の新規のお客様はまだいません'}
-                message={rows.length ? null : 'SalonOne で会計が済んだ初回の来店が、ここに並びます'} />
+                message={rows.length ? null : 'SalonOne の初回の来店が、ここに並びます'} />
             </Card>
           ) : (
             <ul className="grid gap-2.5 md:grid-cols-2 xl:grid-cols-3">
@@ -281,7 +282,9 @@ function LeadList({ month, storeId }) {
           )}
           <p className="flex items-start gap-1.5 text-xs leading-relaxed text-muted">
             <Icon name="info" size={13} className="mt-0.5 shrink-0" />
-            新規はその店舗で初めて会計が済んだ来店です（売上分析の新規数と同じ）。媒体は SalonOne の来店経由、メニューは SalonOne から届く時はそのまま、届かない時は記録で選べます。
+            新規は SalonOne の「初回来店」のお客様で、来店した日の月に並べます（売上分析の新規数と同じ。SalonOne の「新規管理」は予約を受け付けた月なので、人数が違います）。来店の時刻を過ぎた初回の予約は、会計が済んでいなくても SalonOne が新規に数えるので「会計前」と出して並べます
+            {data.counts.open ? `（日が過ぎて会計前のままのお客様が ${num(data.counts.open)}名います。来店していない場合は、SalonOne でキャンセルにすると新規から外れます）` : ''}。
+            媒体は SalonOne の来店経由、メニューは SalonOne から届く時はそのまま、届かない時は記録で選べます。
             SalonOne でのプランの購入は、初回の来店とそのあとの来店の分です。この記録はインセンティブの計算には使いません。
           </p>
         </div>

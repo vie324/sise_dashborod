@@ -1,3 +1,4 @@
+import { useEffect, useState } from 'react';
 import { useApp } from '../../app/state.jsx';
 import { navigate } from '../../app/router.js';
 import { MonthPicker, StorePicker } from '../../ui/pickers.jsx';
@@ -47,19 +48,39 @@ const NOTE_TONES = {
   bad: 'border-[#efc0c0] bg-[#fdf2f2] text-[#8f2121] dark:border-[#d03b3b]/30 dark:bg-[#d03b3b]/10 dark:text-[#f2b0b0]',
 };
 
+/** 自動で読み直すまでの秒数（読み上げでは秒数を毎秒読まないよう、最初の文だけ） */
+function RetryCountdown({ at }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  const left = Math.ceil((at - now) / 1000);
+  return <span aria-hidden="true" className="num">{left > 0 ? `（あと ${left}秒）` : '（読み込んでいます）'}</span>;
+}
+
+/**
+ * SalonOne のデータを読めなかった時の案内。1分あたりの利用上限に当たった時は、自動で読み直すまでの時間を出す（src/lib/hooks.js）
+ * @param {Error} error useSummary・useTrend などの error
+ */
+export function LoadError({ error, title = 'SalonOne のデータを取得できませんでした', className = 'mb-4' }) {
+  if (error.retryAt) {
+    return (
+      <Banner tone="warn" title="SalonOne から 1分間に読み込める回数の上限に達しました" className={className}>
+        読み込めた分は残っています。続きを自動で読み込むので、このままお待ちください<RetryCountdown at={error.retryAt} />
+      </Banner>
+    );
+  }
+  return <Banner tone="bad" title={title} className={className}>{error.message || String(error)}</Banner>;
+}
+
 /**
  * サーバーから返った注意事項（デモ・未連携など）と制度開始前の「試算」の注意。
  * 毎回目に入るものなので 1行に収め、数字の邪魔をしないようにする。
  * @param {boolean} [preview] 制度開始前の月なら「試算」の注意も出す
  */
 export function DataWarnings({ data, error, preview = false }) {
-  if (error && !data) {
-    return (
-      <Banner tone="bad" title="SalonOne のデータを取得できませんでした" className="mb-4">
-        {error.message || String(error)}
-      </Banner>
-    );
-  }
+  if (error && !data) return <LoadError error={error} />;
   if (!data) return null;
   const admin = isAdminLike();
   const notes = [];
@@ -71,6 +92,8 @@ export function DataWarnings({ data, error, preview = false }) {
       notes.push({ key, tone: 'bad', icon: 'circle-alert', text: w.message });
     } else if (w.code === 'stale') {
       notes.push({ key, tone: 'warn', icon: 'history', text: w.message });
+    } else if (w.code === 'splitStaff') {
+      notes.push({ key, tone: 'warn', icon: 'users-round', text: w.message.replace(/（設定 > SalonOne連携）。?$/, ''), action: admin ? { label: '合算する', onClick: openSalonOneSettings } : null });
     } else if (w.code === 'unmappedStore' || w.code === 'unmappedShop' || w.code === 'duplicateShop' || w.code === 'unmappedMe') {
       notes.push({ key, tone: 'warn', icon: 'link-2-off', text: w.message.replace(/（設定 > SalonOne連携）。?$/, ''), action: admin && w.code !== 'unmappedMe' ? { label: '対応付ける', onClick: openSalonOneSettings } : null });
     } else {

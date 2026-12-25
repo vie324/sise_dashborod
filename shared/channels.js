@@ -30,9 +30,11 @@ export function channelLabel(key) {
 // ため meta を instagram より先に置く）。
 // 「HP」は業界ではホットペッパーの略として使われることが多く、制度資料の計算例
 // （HP 10名 / Meta 5名 / Web 3名）でもホットペッパーを指しているため hotpepper に寄せる。
+// 「HP/SEO」の HP は自社のホームページ（検索からの来店）なので、ホットペッパーの判定より先に homepage に寄せる。
 // Google マップ（MEO）やチラシは 3 経路に含めないため、どれにも当てはまらず other になる。
 const KEYWORD_RULES = [
   { key: 'referral', re: /紹介|リファラル|referral/i },
+  { key: 'homepage', re: /\bseo\b/i },
   { key: 'hotpepper', re: /ホットペッパー|ﾎｯﾄﾍﾟｯﾊﾟｰ|hot\s*pepper|hpb|サロンボード|salon\s*board|^hp$|^hp[\s_\-（(]/i },
   { key: 'meta', re: /\bmeta\b|メタ広告|facebook|フェイスブック|\bfb\b|インスタ広告|instagram\s*広告/i },
   { key: 'minimo', re: /minimo|ミニモ/i },
