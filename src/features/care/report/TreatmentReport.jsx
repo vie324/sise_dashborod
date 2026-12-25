@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useRef, useState } from 'react';
-import { Badge, Button, Card, Field, Input, Segmented, Select, Textarea, cx } from '../../../ui/primitives.jsx';
+import { Badge, Banner, Button, Card, Field, Input, Segmented, Select, Textarea, cx } from '../../../ui/primitives.jsx';
 import Icon from '../../../ui/Icon.jsx';
 import { confirmDialog, showToast } from '../../../ui/feedback.jsx';
 import { addDays, isDate, todayJst } from '../../../../shared/dates.js';
@@ -8,7 +8,7 @@ import { ScorePill } from '../posture/ScoreBits.jsx';
 import OutputActions from '../shared/OutputActions.jsx';
 import PrintPortal from '../shared/PrintPortal.jsx';
 import { fileNamePart } from '../shared/exportImage.js';
-import { initialCustomerName, initialStaffName, useSharedCustomerName } from '../shared/prefill.js';
+import { initialCustomerName, initialStaffName, useLeftover, useSharedCustomerName } from '../shared/prefill.js';
 import { dotDate, honorific } from '../shared/labels.js';
 import ReportPreviewCard from './ReportPreviewCard.jsx';
 import PostureCameraModal from './PostureCameraModal.jsx';
@@ -63,6 +63,8 @@ export default function TreatmentReport({ active = true }) {
   const [postureResult, setPostureResult] = useState(null); // { analysis, viewMode }
   const fileInputRef = useRef(null);
   const previewRef = useRef(null);
+  const leftover = useLeftover(!!photo || !!coachComment.trim() || !!customStretch.trim() || coupon !== 'none'
+    || Object.keys(selectedStretches).length > 0 || JSON.stringify(scores) !== JSON.stringify(EMPTY_SCORES));
 
   // ---- 入力 ----
   const toggleMenu = (m) => setMenuChecks((prev) => ({ ...prev, [m]: !prev[m] }));
@@ -120,10 +122,11 @@ export default function TreatmentReport({ active = true }) {
     showToast(`写真と★姿勢のスコア（${five.toFixed(1)}）を反映しました`, 'success');
   }, []);
 
-  const resetForm = async () => {
+  /** name: リセットした後に入れておくお客様名（前のお客様の入力を消して、いまのお客様から始める時） */
+  const resetForm = async (name = '') => {
     const ok = await confirmDialog({ title: '入力リセット', message: '入力内容をすべてリセットしますか？', confirmLabel: 'リセット', variant: 'danger' });
     if (!ok) return;
-    setCustomerName('');
+    setCustomerName(name);
     setStaffName(initialStaffName());
     setVisitDate(todayJst());
     setMenuChecks({ 骨盤矯正: false, 姿勢矯正: false, 小顔矯正: false, ほぐし: false });
@@ -176,6 +179,11 @@ export default function TreatmentReport({ active = true }) {
 
   return (
     <div className="space-y-4">
+      {leftover ? (
+        <Banner tone="warn" title={`前のお客様（${leftover} 様）の写真・入力が残っています`} action={<Button size="sm" variant="secondary" icon="rotate-ccw" onClick={() => resetForm(initialCustomerName())}>リセット</Button>}>
+          別のお客様のレポートに入らないように、リセットしてから入力してください。
+        </Banner>
+      ) : null}
       <div className="flex flex-wrap items-center justify-between gap-2 min-[1100px]:hidden">
         <Segmented value={pane} onChange={setPane} options={PANES} ariaLabel="表示の切り替え" />
       </div>
@@ -185,7 +193,7 @@ export default function TreatmentReport({ active = true }) {
         <div className={cx('space-y-4', pane === 'edit' ? '' : 'hidden min-[1100px]:block')}>
           <div className="flex items-center justify-between gap-2">
             <p className="text-xs text-muted">入力するとプレビューにすぐ反映されます</p>
-            <Button size="sm" variant="ghost" icon="rotate-ccw" onClick={resetForm}>入力をリセット</Button>
+            <Button size="sm" variant="ghost" icon="rotate-ccw" onClick={() => resetForm()}>入力をリセット</Button>
           </div>
 
           <Section no="①" title="基本情報">

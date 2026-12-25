@@ -16,7 +16,7 @@ import ComparisonViewer from './ComparisonViewer.jsx';
 import OutputActions from '../shared/OutputActions.jsx';
 import PrintPortal from '../shared/PrintPortal.jsx';
 import { downloadJson, fileNamePart } from '../shared/exportImage.js';
-import { initialCustomerName, initialStaffName, useSharedCustomerName } from '../shared/prefill.js';
+import { initialCustomerName, initialStaffName, useLeftover, useSharedCustomerName } from '../shared/prefill.js';
 
 // ============================================================
 // 姿勢分析
@@ -260,6 +260,7 @@ export default function PostureAnalysis({ active = true }) {
     [before, after],
   );
   const hasBefore = VIEW_MODES.some((v) => before[v]);
+  const leftover = useLeftover(hasBefore || VIEW_MODES.some((v) => after[v]) || !!captured);
   const reportMode = pairs.length ? 'comparison' : analysis && total != null ? 'single' : null;
 
   const composeEntries = useMemo(() => {
@@ -324,6 +325,11 @@ export default function PostureAnalysis({ active = true }) {
 
   return (
     <div className="space-y-4">
+      {leftover ? (
+        <Banner tone="warn" title={`前のお客様（${leftover} 様）の写真が残っています`} action={<Button size="sm" variant="secondary" icon="trash-2" onClick={clearAll}>消去する</Button>}>
+          別のお客様のレポートに入らないように、消去してから撮影してください。
+        </Banner>
+      ) : null}
       <Card title="レポート情報" icon="user">
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
           <Field label="お客様名" htmlFor="posture-customer">

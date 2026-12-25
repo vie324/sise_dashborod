@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { cx } from '../../../ui/primitives.jsx';
 import Icon from '../../../ui/Icon.jsx';
 import { TOAST_STYLE } from '../../../ui/feedback.jsx';
+import { useOverlay } from '../../../ui/overlay.js';
 import { canShareFiles, downloadBlob, fileNamePart, isIOS } from '../shared/exportImage.js';
 import { useWakeLock } from '../counseling/present/Presentation.jsx';
 import { SKETCH_PAGES, pageById, pageTitle, pageLayout } from './pages.js';
@@ -142,16 +143,16 @@ export default function SketchBoard({ startPage, sketches, onChange, onClose, gu
   }, []);
   useEffect(() => () => clearTimeout(noticeTimer.current), []);
 
-  // 開いた時: 背面のスクロールと操作を止め（inert）、フォーカスを移す。閉じたら元に戻す
+  // Esc・スマホの「戻る」で閉じる（書き込みは親が持っているので消えない）
+  useOverlay(true, onClose);
+
+  // 開いた時: 背面の操作を止め（inert）、フォーカスを移す。閉じたら元に戻す
   useEffect(() => {
     const before = document.activeElement;
-    const overflow = document.body.style.overflow;
     const app = document.getElementById('root');
-    document.body.style.overflow = 'hidden';
     if (app) app.inert = true;
     if (rootRef.current) rootRef.current.focus({ preventScroll: true });
     return () => {
-      document.body.style.overflow = overflow;
       if (app) app.inert = false;
       if (before && before.focus) before.focus({ preventScroll: true });
     };
@@ -311,10 +312,9 @@ export default function SketchBoard({ startPage, sketches, onChange, onClose, gu
     }
   }, [setCam, notify]);
 
-  // キー操作: Esc で閉じる、⌘/Ctrl + Z で元に戻す、⌘/Ctrl + Shift + Z・Ctrl + Y でやり直す、+ − で拡大・縮小、0 で開いた時の大きさ
+  // キー操作: ⌘/Ctrl + Z で元に戻す、⌘/Ctrl + Shift + Z・Ctrl + Y でやり直す、+ − で拡大・縮小、0 で開いた時の大きさ
   useEffect(() => {
     const onKey = (e) => {
-      if (e.key === 'Escape') { e.preventDefault(); onClose(); return; }
       if (e.ctrlKey || e.metaKey) {
         const k = e.key.toLowerCase();
         if (k === 'z' && !e.shiftKey) { e.preventDefault(); undo(); }
@@ -328,7 +328,7 @@ export default function SketchBoard({ startPage, sketches, onChange, onClose, gu
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [onClose, undo, redo, zoomBy, fit]);
+  }, [undo, redo, zoomBy, fit]);
 
   // ホイール: 動かす（⌘/Ctrl + ホイール・トラックパッドのピンチは拡大・縮小）。Safari のトラックパッドのピンチ（gesture*）も拡大・縮小
   useEffect(() => {

@@ -1,7 +1,8 @@
-import { useEffect } from 'react';
+import { useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { IconButton, cx } from '../../../ui/primitives.jsx';
 import Icon from '../../../ui/Icon.jsx';
+import { useFocusTrap, useOverlay } from '../../../ui/overlay.js';
 import { getTotal, scoreBg, scoreColor, scoreColorOnDark, scoreLabel } from './scoring.js';
 
 // ============================================================
@@ -38,17 +39,9 @@ function Side({ label, entry, accent }) {
 export default function ComparisonViewer({ view, pairs, onChange, onClose }) {
   const pair = pairs.find((p) => p.key === view);
 
-  useEffect(() => {
-    if (!pair) return undefined;
-    const onKey = (e) => { if (e.key === 'Escape') onClose(); };
-    document.addEventListener('keydown', onKey);
-    const prev = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    return () => {
-      document.removeEventListener('keydown', onKey);
-      document.body.style.overflow = prev;
-    };
-  }, [pair, onClose]);
+  const rootRef = useRef(null);
+  useOverlay(!!pair, onClose);
+  useFocusTrap(!!pair, rootRef);
 
   if (!pair) return null;
   const bTotal = getTotal(pair.before.analysis);
@@ -57,7 +50,7 @@ export default function ComparisonViewer({ view, pairs, onChange, onClose }) {
   const up = diff == null || diff >= 0;
 
   return createPortal(
-    <div className="fixed inset-0 z-[60] flex flex-col bg-[#0b0f0d] text-white animate-fade-in" role="dialog" aria-modal="true" aria-label={`${pair.label}のビフォーアフター比較`}>
+    <div ref={rootRef} className="fixed inset-0 z-[60] flex flex-col bg-[#0b0f0d] text-white animate-fade-in" role="dialog" aria-modal="true" aria-label={`${pair.label}のビフォーアフター比較`}>
       <div className="flex items-center justify-between gap-2 px-3 py-3 safe-top sm:px-5">
         <div className="flex min-w-0 gap-1.5 overflow-x-auto">
           {pairs.map((p) => {

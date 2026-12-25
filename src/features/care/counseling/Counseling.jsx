@@ -327,10 +327,11 @@ export default function Counseling({ active = true, onOpenTool }) {
   // 画面右上の ⟳（全体の更新）でも取り直す
   const { reload: reloadSheetStores } = sheetStores;
   useEffect(() => {
+    if (!active) return undefined;
     const on = () => { reloadSheetStores(); if (ready) refresh(); };
     window.addEventListener('sise:refresh', on);
     return () => window.removeEventListener('sise:refresh', on);
-  }, [ready, refresh, reloadSheetStores]);
+  }, [active, ready, refresh, reloadSheetStores]);
 
   // ---- 診断 ----
   const recommendation = useMemo(() => recommendPlans(concerns, feedbacks), [concerns, feedbacks]);
@@ -385,10 +386,10 @@ export default function Counseling({ active = true, onOpenTool }) {
   return (
     <div className="space-y-4">
       <Card title="本日のお客様" icon="calendar-check"
-        subtitle={guest ? null : 'SalonOne の今日の予約から、ご説明するお客様を選びます'}
+        subtitle={guest ? null : <span className="hidden sm:inline">SalonOne の今日の予約から、ご説明するお客様を選びます</span>}
         actions={(
           <>
-            {visits.shown && visits.shown.mode === 'demo' ? <Badge tone="gold" icon="flask-conical">デモ</Badge> : null}
+            {visits.shown && visits.shown.mode === 'demo' ? <Badge tone="gold" icon="flask-conical" className="hidden sm:inline-flex">デモ</Badge> : null}
             <StorePicker stores={stores.map((s) => ({ id: String(s.id), name: s.name }))} value={storeId} onChange={changeStore} />
           </>
         )}>

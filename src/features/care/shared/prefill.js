@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { currentAccess } from '../../../lib/access.js';
 
 // お客様名の引き継ぎ（カウンセリングで選んだお客様 → 姿勢分析・施術レポート）。
@@ -37,6 +37,33 @@ export function useSharedCustomerName(setValue) {
     window.addEventListener(CUSTOMER_EVENT, on);
     return () => window.removeEventListener(CUSTOMER_EVENT, on);
   }, [setValue]);
+}
+
+/**
+ * 写真・入力を残したまま、カウンセリングで別のお客様が選ばれたか → 前のお客様のお名前（残っていなければ ''）。
+ * 前のお客様の写真を、別のお客様のレポートに入れてしまわないための案内に使う
+ * @param {boolean} hasContent 写真・入力があるか
+ */
+export function useLeftover(hasContent) {
+  const owner = useRef(''); // 中身がどのお客様のものか
+  const content = useRef(hasContent);
+  content.current = hasContent;
+  const [left, setLeft] = useState('');
+  useEffect(() => {
+    owner.current = hasContent ? initialCustomerName() : '';
+    if (!hasContent) setLeft('');
+  }, [hasContent]);
+  useEffect(() => {
+    const on = (e) => {
+      const name = String((e && e.detail) || '');
+      if (!name || !content.current) return;
+      if (!owner.current) owner.current = name; // お客様を選ぶ前に撮った写真は、このあと選んだお客様のもの
+      setLeft(owner.current === name ? '' : owner.current);
+    };
+    window.addEventListener(CUSTOMER_EVENT, on);
+    return () => window.removeEventListener(CUSTOMER_EVENT, on);
+  }, []);
+  return left;
 }
 
 // スタッフURLで開いている時は担当者名を最初から入れておく
