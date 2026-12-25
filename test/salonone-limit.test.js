@@ -42,7 +42,16 @@ before(async () => {
   dbHandler = (await import('../api/db/index.js')).default;
 });
 
+/** 前のテストで途中までにした読み込みの残りが終わるのを待つ（次のテストの呼び出しの数に混ざらないように） */
+async function quiet() {
+  for (let n = -1; n !== calls.length;) {
+    n = calls.length;
+    await new Promise((r) => setTimeout(r, 40));
+  }
+}
+
 beforeEach(async () => {
+  await quiet();
   calls = [];
   globalThis.fetch = fakeFetch(calls);
   provider.clearSalonOneCache();
@@ -115,6 +124,23 @@ test('「更新」で利用上限に当たっても、前に取った数字が�
   assert.match(stale.message, /時点のデータを表示しています.*利用上限/);
 });
 
+test('読み込み中に「更新」を押し、その取り直しが利用上限に当たっても、先に読めた数字を消さない', async () => {
+  // 同じものの 2回目からを利用上限にする
+  const seen = new Set();
+  globalThis.fetch = limited(fakeFetch(calls), (u) => { const k = u.pathname + u.search; const again = seen.has(k); seen.add(k); return again; });
+  const [first, again] = await Promise.all([
+    summary.buildSummary(null, { month: CURRENT, storeId: 'all' }),
+    summary.buildSummary(null, { month: CURRENT, storeId: 'all', refresh: true }),
+  ]);
+  assert.ok(first.store.depositSales > 0);
+  assert.equal(again.store.depositSales, first.store.depositSales);
+  assert.match(again.warnings.find((w) => w.code === 'stale').message, /利用上限/);
+  // その後に開いた時も、すぐ取りに行かずに同じ数字を出す
+  const n = calls.length;
+  assert.equal((await summary.buildSummary(null, { month: CURRENT, storeId: 'all' })).store.depositSales, first.store.depositSales);
+  assert.equal(calls.length, n);
+});
+
 test('推移: 2ヶ月以上前の月の売上サマリは記録して、次からは SalonOne を呼ばない。今日の継続指標も記録を使う', async () => {
   const first = await summary.buildTrend(null, { months: 5, endMonth: CURRENT, storeId: 'all' });
   assert.equal(calls.filter(isSales).length, 10); // 2店舗 × 5ヶ月
@@ -177,7 +203,8 @@ test('推移が利用上限に当たっても、取れた月の記録は残り�
 });
 
 test('ほぼ同時の取り直し: 同じものを 2回取りに行かない（3ヶ月の目標・サマリと推移の「更新」）', async () => {
-  const start = realNow();
+  // 時計を止めて試す。前のテストで起こした利用上限の待ち時間（0.01秒）が過ぎてから止めないと、いつまでも待ち続ける
+  const start = realNow() + 1000;
   Date.now = () => start;
   try {
     await summary.buildSummary(null, { month: CURRENT, storeId: 'all' });
