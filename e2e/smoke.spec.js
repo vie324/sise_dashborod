@@ -43,6 +43,38 @@ test.describe('基本起動', () => {
     await expect(page.getByRole('heading', { name: '理由ごとの人数' })).toBeVisible({ timeout: 20000 });
   });
 
+  test('月を選ぶと URL に入り、別の画面へ移っても同じ月のまま', async ({ page }) => {
+    await page.goto('/#/sales');
+    const prev = page.getByRole('button', { name: '前の月' }).filter({ visible: true }).first();
+    const login = page.getByRole('heading', { name: '管理者ログイン' });
+    await expect(prev.or(login)).toBeVisible({ timeout: 20000 });
+    test.skip(await login.isVisible(), '管理者ログインが必要な環境');
+    await prev.click();
+    await expect(page).toHaveURL(/#\/sales\?m=\d{4}-\d{2}/);
+    const picked = new URL(page.url()).hash.split('m=')[1];
+    await page.locator('a[href^="#/incentives"]').filter({ visible: true }).first().click();
+    await expect(page).toHaveURL(new RegExp(`#/incentives\\?m=${picked}`));
+  });
+
+  test('検索（虫めがね）から画面を移れる。スマホの「戻る」は、画面を移らずに検索だけを閉じる', async ({ page }) => {
+    await page.goto('/#/');
+    const open = page.getByRole('button', { name: /検索/ }).filter({ visible: true }).first();
+    const login = page.getByRole('heading', { name: '管理者ログイン' });
+    await expect(open.or(login)).toBeVisible({ timeout: 20000 });
+    test.skip(await login.isVisible(), '管理者ログインが必要な環境');
+    await open.click();
+    const dialog = page.getByRole('dialog');
+    await expect(dialog).toBeVisible();
+    await page.goBack();
+    await expect(dialog).toBeHidden();
+    await expect(page).toHaveURL(/#\/(\?.*)?$/);
+    await open.click();
+    await dialog.getByRole('combobox').fill('しんきだいちょう'); // ひらがなでも探せる
+    await page.keyboard.press('Enter');
+    await expect(page).toHaveURL(/#\/leads/);
+    await expect(dialog).toBeHidden();
+  });
+
   test('施術ツールの骨格図に書き込める（書く → 元に戻すが使える → 閉じると書き込みの数が出る）', async ({ page }) => {
     await page.addInitScript(() => { try { localStorage.setItem('sise_care_tool', 'counseling'); } catch (_) { /* noop */ } });
     await page.goto('/#/care');
